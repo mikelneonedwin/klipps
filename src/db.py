@@ -24,10 +24,6 @@ class _LockedCursor:
         with self._lock:
             return self._cursor.fetchall()
 
-    def fetchmany(self, size=None):
-        with self._lock:
-            return self._cursor.fetchmany(size) if size is not None else self._cursor.fetchmany()
-
     @property
     def rowcount(self):
         return self._cursor.rowcount
@@ -35,13 +31,6 @@ class _LockedCursor:
     @property
     def lastrowid(self):
         return self._cursor.lastrowid
-
-    @property
-    def description(self):
-        return self._cursor.description
-
-    def __iter__(self):
-        return iter(self.fetchall())
 
 
 class LockedConnection:
@@ -65,10 +54,6 @@ class LockedConnection:
         with self._lock:
             return self._conn.executescript(*args, **kwargs)
 
-    def cursor(self, *args, **kwargs):
-        with self._lock:
-            return self._conn.cursor(*args, **kwargs)
-
     def commit(self) -> None:
         with self._lock:
             self._conn.commit()
@@ -76,6 +61,10 @@ class LockedConnection:
     def rollback(self) -> None:
         with self._lock:
             self._conn.rollback()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -175,8 +164,8 @@ def connect(db_path: str | Path) -> LockedConnection:
     return LockedConnection(conn)
 
 
-def _migrate_sessions(conn: LockedConnection) -> None:
-    """Add columns introduced after the first prototype schema."""
+def _migrate_attendance_sessions(conn: LockedConnection) -> None:
+    """Add attendance_sessions columns introduced after the first prototype schema."""
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(attendance_sessions)").fetchall()}
     for name in ("course_name", "course_title"):
         if name not in columns:
@@ -185,5 +174,9 @@ def _migrate_sessions(conn: LockedConnection) -> None:
 
 def init_db(conn: LockedConnection) -> None:
     conn.executescript(SCHEMA)
-    _migrate_sessions(conn)
+    _migrate_attendance_sessions(conn)
+    # 'processing' only exists while this process runs inference. Any rows left
+    # in that state at startup are stale from a crashed run, so reset them to
+    # draft; otherwise the session could never be reprocessed or submitted.
+    conn.execute("UPDATE attendance_sessions SET status = 'draft' WHERE status = 'processing'")
     conn.commit()

@@ -24,9 +24,9 @@ def seed_basic(svc: AttendanceService):
     svc.register_face(user_id=alice["id"], actor_user_id=alice["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.jpg")
     svc.register_face(user_id=bobby["id"], actor_user_id=bobby["id"], image_bytes=make_face_image((0, 255, 0)), filename="bobby.jpg")
     course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
-    svc.enroll_student(lecturer_id=lecturer["id"], course_id=course["id"], student_id=alice["id"])
-    svc.enroll_student(lecturer_id=lecturer["id"], course_id=course["id"], student_id=bobby["id"])
-    svc.assign_course_rep(lecturer_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
+    svc.enroll_student(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], course_id=course["id"], student_id=alice["id"])
+    svc.enroll_student(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], course_id=course["id"], student_id=bobby["id"])
+    svc.assign_course_rep(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
     session = svc.create_attendance_session(
         course_id=course["id"],
         created_by=alice["id"],
@@ -43,19 +43,23 @@ def test_register_user_and_face(tmp_path):
     updated = svc.register_face(user_id=student["id"], actor_user_id=student["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.jpg")
     assert updated["has_face"] is True
     assert updated["has_face_photo"] is True
-    assert "user_1_" in updated["face_photo_path"]
-    assert updated["face_photo_path"].endswith(".jpg")
+    assert "face_photo_path" not in updated
+    photo_path = svc.conn.execute("SELECT face_photo_path FROM users WHERE id = ?", (student["id"],)).fetchone()["face_photo_path"]
+    assert "user_1_" in photo_path
+    assert photo_path.endswith(".jpg")
 
 
 def test_replaced_face_photo_removes_old_file(tmp_path):
     svc = make_service(tmp_path)
     student = svc.create_user(name="Alice", email="alice@example.com", reg_number="STU001", role="student")
-    first = svc.register_face(user_id=student["id"], actor_user_id=student["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.jpg")
-    second = svc.register_face(user_id=student["id"], actor_user_id=student["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.png")
-    assert "user_1_" in first["face_photo_path"] and first["face_photo_path"].endswith(".jpg")
-    assert "user_1_" in second["face_photo_path"] and second["face_photo_path"].endswith(".png")
-    assert not Path(first["face_photo_path"]).exists()
-    assert Path(second["face_photo_path"]).exists()
+    svc.register_face(user_id=student["id"], actor_user_id=student["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.jpg")
+    first_path = svc.conn.execute("SELECT face_photo_path FROM users WHERE id = ?", (student["id"],)).fetchone()["face_photo_path"]
+    svc.register_face(user_id=student["id"], actor_user_id=student["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.png")
+    second_path = svc.conn.execute("SELECT face_photo_path FROM users WHERE id = ?", (student["id"],)).fetchone()["face_photo_path"]
+    assert "user_1_" in first_path and first_path.endswith(".jpg")
+    assert "user_1_" in second_path and second_path.endswith(".png")
+    assert not Path(first_path).exists()
+    assert Path(second_path).exists()
 
 
 def test_lecturer_face_assist_requires_enrollment(tmp_path):
@@ -65,7 +69,7 @@ def test_lecturer_face_assist_requires_enrollment(tmp_path):
     with pytest.raises(AttendanceError, match="enrolled in their course"):
         svc.register_face(user_id=student["id"], actor_user_id=lecturer["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.jpg")
     course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
-    svc.enroll_student(lecturer_id=lecturer["id"], course_id=course["id"], student_id=student["id"])
+    svc.enroll_student(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], course_id=course["id"], student_id=student["id"])
     assisted = svc.register_face(user_id=student["id"], actor_user_id=lecturer["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.jpg")
     assert assisted["has_face"] is True
 
@@ -77,12 +81,12 @@ def test_only_lecturer_can_assign_course_rep(tmp_path):
     bobby = svc.create_user(name="Bobby", email="bobby@example.com", reg_number="STU002", role="student")
     course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
 
-    updated = svc.assign_course_rep(lecturer_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
+    updated = svc.assign_course_rep(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
     assert updated["is_course_rep"] is True
     assert course["id"] in updated["course_rep_course_ids"]
 
     with pytest.raises(AttendanceError, match="Only a lecturer"):
-        svc.assign_course_rep(lecturer_id=bobby["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=False)
+        svc.assign_course_rep(lecturer_id=bobby["id"], actor_user_id=bobby["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=False)
 
 
 def test_process_video_marks_present_absent_and_flags_unknown_for_review(tmp_path):
@@ -183,7 +187,7 @@ def test_course_rep_sets_session_course_name_and_title(tmp_path):
     lecturer = svc.create_user(name="Lecturer", email="lecturer@example.com", reg_number="LEC001", role="lecturer")
     alice = svc.create_user(name="Alice", email="alice@example.com", reg_number="STU001", role="student")
     course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
-    svc.assign_course_rep(lecturer_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
+    svc.assign_course_rep(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
 
     session = svc.create_attendance_session(
         created_by=alice["id"],
@@ -215,7 +219,7 @@ def test_top_level_course_labels_are_used(tmp_path):
     lecturer = svc.create_user(name="Lecturer", email="lecturer@example.com", reg_number="LEC001", role="lecturer")
     alice = svc.create_user(name="Alice", email="alice@example.com", reg_number="STU001", role="student")
     course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
-    svc.assign_course_rep(lecturer_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
+    svc.assign_course_rep(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
 
     session = svc.create_attendance_session(
         created_by=alice["id"],
@@ -235,7 +239,7 @@ def test_draft_session_can_be_reprocessed_after_new_enrollment(tmp_path):
     svc.conn.execute("DELETE FROM enrollments WHERE course_id = ? AND student_id = ?", (course["id"], bobby["id"]))
     svc.conn.commit()
     svc.process_session_video(session_id=session["id"], actor_user_id=alice["id"], video_bytes=make_video([10], tmp_path), frame_stride=1)
-    svc.enroll_student(lecturer_id=lecturer["id"], course_id=course["id"], student_id=bobby["id"])
+    svc.enroll_student(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], course_id=course["id"], student_id=bobby["id"])
     # Reprocessing a draft replaces records and includes the new student.
     result = svc.process_session_video(session_id=session["id"], actor_user_id=alice["id"], video_bytes=make_video([10], tmp_path), frame_stride=1)
     assert any(r["student_id"] == bobby["id"] for r in result["records"])
@@ -271,6 +275,47 @@ def test_submit_requires_every_enrolled_student_recorded(tmp_path):
         svc.submit_session(session_id=session["id"], actor_user_id=alice["id"])
 
 
+def test_enroll_student_requires_matching_actor(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer = svc.create_user(name="Lecturer", email="lecturer@example.com", reg_number="LEC001", role="lecturer")
+    other = svc.create_user(name="Other", email="other@example.com", reg_number="LEC002", role="lecturer")
+    alice = svc.create_user(name="Alice", email="alice@example.com", reg_number="STU001", role="student")
+    course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
+    with pytest.raises(AttendanceError, match="enroll students"):
+        svc.enroll_student(lecturer_id=lecturer["id"], actor_user_id=other["id"], course_id=course["id"], student_id=alice["id"])
+    first = svc.enroll_student(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], course_id=course["id"], student_id=alice["id"])
+    second = svc.enroll_student(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], course_id=course["id"], student_id=alice["id"])
+    assert first["created"] is True
+    assert second["created"] is False
+
+
+def test_review_cannot_be_resolved_while_processing(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer, alice, bobby, course, session = seed_basic(svc)
+    video = make_video([10, 30], tmp_path)
+    result = svc.process_session_video(session_id=session["id"], actor_user_id=alice["id"], video_bytes=video, frame_stride=1)
+    review = [r for r in result["records"] if r["status"] == "review"][0]
+    svc.conn.execute("UPDATE attendance_sessions SET status = 'processing' WHERE id = ?", (session["id"],))
+    svc.conn.commit()
+    with pytest.raises(AttendanceError, match="draft"):
+        svc.resolve_review_record(session_id=session["id"], record_id=review["id"], actor_user_id=alice["id"], student_id=None, mark_present=False)
+
+
+def test_stale_processing_session_is_reset_on_startup(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer, alice, bobby, course, session = seed_basic(svc)
+    svc.conn.execute("UPDATE attendance_sessions SET status = 'processing' WHERE id = ?", (session["id"],))
+    svc.conn.commit()
+    init_db(svc.conn)
+    assert svc.get_session(session["id"])["status"] == "draft"
+
+
+def test_list_users_rejects_unknown_role(tmp_path):
+    svc = make_service(tmp_path)
+    with pytest.raises(AttendanceError, match="Role must be"):
+        svc.list_users(role="admin")
+
+
 def test_session_read_is_scoped(tmp_path):
     svc = make_service(tmp_path)
     lecturer, alice, bobby, course, session = seed_basic(svc)
@@ -294,7 +339,7 @@ def test_non_rep_cannot_process_or_submit(tmp_path):
     svc = make_service(tmp_path)
     lecturer, alice, bobby, course, session = seed_basic(svc)
     charlie = svc.create_user(name="Charlie", email="charlie@example.com", reg_number="STU003", role="student")
-    svc.enroll_student(lecturer_id=lecturer["id"], course_id=course["id"], student_id=charlie["id"])
+    svc.enroll_student(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], course_id=course["id"], student_id=charlie["id"])
     video = make_video([10, 30], tmp_path)
     with pytest.raises(AttendanceError, match="course representative"):
         svc.process_session_video(session_id=session["id"], actor_user_id=charlie["id"], video_bytes=video, frame_stride=1)

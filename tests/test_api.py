@@ -25,9 +25,9 @@ def test_api_end_to_end_flow(tmp_path):
     assert r.status_code == 200
 
     course = client.post("/courses", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
-    r = client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "student_id": alice["id"]})
+    r = client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "student_id": alice["id"]})
     assert r.status_code == 200
-    r = client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "student_id": bobby["id"]})
+    r = client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "student_id": bobby["id"]})
     assert r.status_code == 200
 
     r = client.post(f"/lecturers/{lecturer['id']}/course-reps/{alice['id']}", json={"course_id": course["id"], "actor_user_id": lecturer["id"]})

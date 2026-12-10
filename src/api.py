@@ -5,14 +5,14 @@ from __future__ import annotations
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .db import LockedConnection, connect, init_db
-from .domain import MAX_PHOTO_BYTES, MAX_VIDEO_BYTES, Role
+from .domain import MAX_PHOTO_BYTES, MAX_VIDEO_BYTES, Role, SessionStatus
 from .face_engine import InsightFaceEngine
 from .service import AttendanceError, AttendanceService, NotFoundError, PermissionDeniedError
 
@@ -54,6 +54,7 @@ class AssignCourseRepRequest(BaseModel):
 
 class EnrollmentRequest(BaseModel):
     lecturer_id: int
+    actor_user_id: int
     student_id: int
 
 
@@ -100,6 +101,9 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
     async def lifespan(_: FastAPI):
         get_service()
         yield
+        svc = state.get("service")
+        if svc is not None:
+            svc.conn.close()
 
     app = FastAPI(title="Klipps", version="0.1.0", lifespan=lifespan)
 
@@ -145,7 +149,7 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
 
     @app.post("/courses/{course_id}/enrollments")
     def enroll_student(course_id: int, payload: EnrollmentRequest, svc: AttendanceService = Depends(get_service)):
-        return svc.enroll_student(lecturer_id=payload.lecturer_id, course_id=course_id, student_id=payload.student_id)
+        return svc.enroll_student(lecturer_id=payload.lecturer_id, actor_user_id=payload.actor_user_id, course_id=course_id, student_id=payload.student_id)
 
     @app.post("/sessions")
     def create_session(payload: CreateSessionRequest, svc: AttendanceService = Depends(get_service)):
@@ -202,7 +206,7 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
     def list_lecturer_sessions(
         lecturer_id: int,
         actor_user_id: int,
-        status: Literal["draft", "submitted"] = "submitted",
+        status: SessionStatus | None = "submitted",
         svc: AttendanceService = Depends(get_service),
     ):
         return svc.list_sessions_for_lecturer(lecturer_id=lecturer_id, actor_user_id=actor_user_id, status=status)

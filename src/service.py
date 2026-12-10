@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from .domain import (
     FINAL_SESSION_STATUSES,
     MAX_UNKNOWN_REVIEWS,
     VALID_ROLES,
+    VIDEO_SUFFIXES,
     RecordStatus,
     Role,
     SessionStatus,
@@ -102,6 +104,26 @@ class AttendanceService:
             raise NotFoundError("Course not found.")
         return course
 
+    def _find_course(self, *, code: str, title: str, lecturer_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM courses WHERE code = ? AND title = ? AND lecturer_id = ?",
+            (code, title, lecturer_id),
+        ).fetchone()
+
+    def _insert_attendance_record(
+        self,
+        *,
+        session_id: int,
+        student_id: int | None,
+        status: RecordStatus,
+        confidence: float | None = None,
+        evidence: dict[str, Any] | None = None,
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, ?, ?, ?, ?)",
+            (session_id, student_id, status, confidence, json.dumps(evidence or {})),
+        )
+
     def _require_lecturer_owns_course(self, *, lecturer_id: int, course_id: int, message: str) -> sqlite3.Row:
         self._require_lecturer(lecturer_id)
         course = self._require_course(course_id)
@@ -146,6 +168,8 @@ class AttendanceService:
         return self._shape_user(self._require_user(user_id))
 
     def list_users(self, *, role: Role | None = None) -> list[dict[str, Any]]:
+        if role is not None and role not in VALID_ROLES:
+            raise AttendanceError("Role must be 'student' or 'lecturer'.")
         query = "SELECT * FROM users"
         params: tuple[Any, ...] = ()
         if role:
@@ -171,6 +195,7 @@ class AttendanceService:
         data["has_face_photo"] = data["face_photo"] is not None
         data.pop("face_embedding", None)
         data.pop("face_photo", None)
+        data.pop("face_photo_path", None)
         return data
 
     def register_face(self, *, user_id: int, actor_user_id: int, image_bytes: bytes, filename: str = "face.jpg") -> dict[str, Any]:
@@ -229,9 +254,9 @@ class AttendanceService:
         student_id: int,
         course_id: int,
         is_course_rep: bool = True,
-        actor_user_id: int | None = None,
+        actor_user_id: int,
     ) -> dict[str, Any]:
-        if actor_user_id is not None and int(actor_user_id) != int(lecturer_id):
+        if int(actor_user_id) != int(lecturer_id):
             raise PermissionDeniedError("Only the owning lecturer can assign a course representative.")
         self._require_lecturer_owns_course(
             lecturer_id=lecturer_id,
@@ -251,7 +276,9 @@ class AttendanceService:
                 self.conn.execute("DELETE FROM course_representatives WHERE course_id = ? AND student_id = ?", (course_id, student_id))
         return self.get_user(student_id)
 
-    def enroll_student(self, *, lecturer_id: int, course_id: int, student_id: int) -> dict[str, Any]:
+    def enroll_student(self, *, lecturer_id: int, actor_user_id: int, course_id: int, student_id: int) -> dict[str, Any]:
+        if int(actor_user_id) != int(lecturer_id):
+            raise PermissionDeniedError("Only the owning lecturer can enroll students in this course.")
         self._require_lecturer_owns_course(
             lecturer_id=lecturer_id,
             course_id=course_id,
@@ -262,24 +289,23 @@ class AttendanceService:
             existing = self.conn.execute(
                 "SELECT 1 FROM enrollments WHERE course_id = ? AND student_id = ?", (course_id, student_id)
             ).fetchone()
-            if existing is None:
-                self.conn.execute("INSERT INTO enrollments (course_id, student_id) VALUES (?, ?)", (course_id, student_id))
-        return {"course_id": course_id, "student_id": student_id, "enrolled": existing is None}
+            created = existing is None
+            if created:
+                try:
+                    self.conn.execute("INSERT INTO enrollments (course_id, student_id) VALUES (?, ?)", (course_id, student_id))
+                except sqlite3.IntegrityError:
+                    created = False
+        return {"course_id": course_id, "student_id": student_id, "created": created}
 
     def create_course(self, *, lecturer_id: int, code: str, title: str, actor_user_id: int) -> dict[str, Any]:
         self._require_lecturer(lecturer_id)
-        actor = self._require_user(actor_user_id, message="Actor user not found.")
-        if int(actor_user_id) != int(lecturer_id) or actor["role"] != "lecturer":
+        if int(actor_user_id) != int(lecturer_id):
             raise PermissionDeniedError("Only the owning lecturer can create a course.")
         code = code.strip().upper()
         title = title.strip()
         if not code or not title:
             raise AttendanceError("Course code and title are required.")
-        existing = self.conn.execute(
-            "SELECT 1 FROM courses WHERE code = ? AND title = ? AND lecturer_id = ?",
-            (code, title, lecturer_id),
-        ).fetchone()
-        if existing is not None:
+        if self._find_course(code=code, title=title, lecturer_id=lecturer_id) is not None:
             raise AttendanceError("Course already exists for this lecturer.")
         try:
             with self.conn.transaction():
@@ -332,10 +358,7 @@ class AttendanceService:
             title = course_title.strip()
             if not code or not title:
                 raise AttendanceError("Course code and title are required.")
-            existing = self.conn.execute(
-                "SELECT id FROM courses WHERE code = ? AND title = ? AND lecturer_id = ?",
-                (code, title, lecturer_id),
-            ).fetchone()
+            existing = self._find_course(code=code, title=title, lecturer_id=lecturer_id)
             if existing is None:
                 raise NotFoundError("Course not found. A lecturer must create the course before a session can be recorded.")
             resolved_course_id = int(existing["id"])
@@ -365,43 +388,46 @@ class AttendanceService:
             cur = self.conn.execute(
                 """
                 INSERT INTO attendance_sessions
-                    (course_id, created_by, course_name, course_title, metadata_json)
-                VALUES (?, ?, ?, ?, ?)
+                    (course_id, created_by, session_date, course_name, course_title, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (int(course["id"]), created_by, course_name_value, course_title_value, json.dumps(payload)),
+                (int(course["id"]), created_by, date.today().isoformat(), course_name_value, course_title_value, json.dumps(payload)),
             )
         return self.get_session(int(cur.lastrowid))
 
     def get_session(self, session_id: int) -> dict[str, Any]:
-        row = self.conn.execute(
-            """
-            SELECT s.*, c.code AS course_code, c.title AS canonical_course_title, c.lecturer_id
-            FROM attendance_sessions s
-            JOIN courses c ON c.id = s.course_id
-            WHERE s.id = ?
-            """,
-            (session_id,),
-        ).fetchone()
-        if row is None:
-            raise NotFoundError("Attendance session not found.")
-        data = dict(row)
-        metadata = json.loads(data.pop("metadata_json") or "{}")
-        canonical_title = data.pop("canonical_course_title")
-        if not data.get("course_title"):
-            data["course_title"] = metadata.get("course_title") or canonical_title
-        if not data.get("course_name"):
-            data["course_name"] = metadata.get("course_name") or data["course_title"]
-        data["metadata"] = metadata
-        records = self.conn.execute(
-            """
-            SELECT r.*, u.name AS student_name, u.reg_number AS student_reg_number
-            FROM attendance_records r
-            LEFT JOIN users u ON u.id = r.student_id
-            WHERE r.session_id = ?
-            ORDER BY r.id
-            """,
-            (session_id,),
-        ).fetchall()
+        # Read the session and its records under one lock hold so concurrent
+        # writes cannot produce a mixed snapshot.
+        with self.conn.transaction():
+            row = self.conn.execute(
+                """
+                SELECT s.*, c.code AS course_code, c.title AS canonical_course_title, c.lecturer_id
+                FROM attendance_sessions s
+                JOIN courses c ON c.id = s.course_id
+                WHERE s.id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Attendance session not found.")
+            data = dict(row)
+            metadata = json.loads(data.pop("metadata_json") or "{}")
+            canonical_title = data.pop("canonical_course_title")
+            if not data.get("course_title"):
+                data["course_title"] = metadata.get("course_title") or canonical_title
+            if not data.get("course_name"):
+                data["course_name"] = metadata.get("course_name") or data["course_title"]
+            data["metadata"] = metadata
+            records = self.conn.execute(
+                """
+                SELECT r.*, u.name AS student_name, u.reg_number AS student_reg_number
+                FROM attendance_records r
+                LEFT JOIN users u ON u.id = r.student_id
+                WHERE r.session_id = ?
+                ORDER BY r.id
+                """,
+                (session_id,),
+            ).fetchall()
         data["records"] = []
         for rec in records:
             item = dict(rec)
@@ -470,7 +496,11 @@ class AttendanceService:
         best_score = -1.0
         second_score = -1.0
         for student in students:
-            score = cosine_similarity(embedding, student["embedding"])
+            try:
+                score = cosine_similarity(embedding, student["embedding"])
+            except ValueError:
+                # A corrupt stored embedding must not crash the whole scan.
+                continue
             if score > best_score:
                 second_score = best_score
                 best_score = score
@@ -563,15 +593,20 @@ class AttendanceService:
             else:
                 record = present.get(int(student["id"]))
                 if record is not None:
-                    self.conn.execute(
-                        "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, ?, 'present', ?, ?)",
-                        (session_id, int(student["id"]), float(record["confidence"]), json.dumps(record["evidence"])),
+                    self._insert_attendance_record(
+                        session_id=session_id,
+                        student_id=int(student["id"]),
+                        status="present",
+                        confidence=float(record["confidence"]),
+                        evidence=record["evidence"],
                     )
                     continue
                 note = "Enrolled student was not confidently identified in the video; manual review required."
-            self.conn.execute(
-                "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, ?, 'review', NULL, ?)",
-                (session_id, int(student["id"]), json.dumps({"note": note})),
+            self._insert_attendance_record(
+                session_id=session_id,
+                student_id=int(student["id"]),
+                status="review",
+                evidence={"note": note},
             )
 
         # Collapse near-identical unknown detections so one stranger does not
@@ -594,15 +629,20 @@ class AttendanceService:
             if key in seen:
                 continue
             seen.add(key)
-            self.conn.execute(
-                "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, NULL, 'review', ?, ?)",
-                (session_id, float(item["confidence"]), json.dumps(item["evidence"])),
+            self._insert_attendance_record(
+                session_id=session_id,
+                student_id=None,
+                status="review",
+                confidence=float(item["confidence"]),
+                evidence=item["evidence"],
             )
             inserted += 1
         if capped:
-            self.conn.execute(
-                "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, NULL, 'review', NULL, ?)",
-                (session_id, json.dumps({"note": f"Additional unknown detections were omitted after {MAX_UNKNOWN_REVIEWS} review items."})),
+            self._insert_attendance_record(
+                session_id=session_id,
+                student_id=None,
+                status="review",
+                evidence={"note": f"Additional unknown detections were omitted after {MAX_UNKNOWN_REVIEWS} review items."},
             )
 
     def process_session_video(
@@ -624,11 +664,22 @@ class AttendanceService:
 
         old_video_path = session["video_path"]
         digest = hashlib.sha256(video_bytes).hexdigest()[:12]
-        video_path = self.videos_dir / f"session_{session_id}_{digest}{Path(filename).suffix or '.mp4'}"
+        suffix = Path(filename).suffix.lower()
+        if suffix not in VIDEO_SUFFIXES:
+            suffix = ".mp4"
+        video_path = self.videos_dir / f"session_{session_id}_{digest}{suffix}"
         # Claim by status only. Inference is slow and must not hold the DB lock,
         # so the prior records and video path stay untouched until the final
         # atomic write. A failed reprocess therefore loses nothing.
         with self.conn.transaction():
+            # Re-verify the rep assignment inside the claim so a rep removed
+            # between the permission check and this transaction cannot proceed.
+            still_rep = self.conn.execute(
+                "SELECT 1 FROM course_representatives WHERE course_id = ? AND student_id = ?",
+                (int(session["course_id"]), actor_user_id),
+            ).fetchone()
+            if still_rep is None:
+                raise PermissionDeniedError("Only the assigned course representative can perform this action for this course.")
             resolved = self.conn.execute(
                 "SELECT 1 FROM attendance_records WHERE session_id = ? AND resolved_by IS NOT NULL LIMIT 1",
                 (session_id,),
@@ -682,8 +733,11 @@ class AttendanceService:
             current = self.conn.execute(
                 "SELECT status FROM attendance_sessions WHERE id = ?", (session_id,)
             ).fetchone()
-            if current is None or current["status"] in FINAL_SESSION_STATUSES:
-                raise AttendanceError("Submitted sessions cannot be modified.")
+            # Only drafts are mutable. A 'processing' session is mid-inference
+            # and its records are about to be replaced, so resolving now would
+            # silently discard the resolution.
+            if current is None or current["status"] != "draft":
+                raise AttendanceError("Only draft sessions can be modified.")
             record = self.conn.execute(
                 "SELECT * FROM attendance_records WHERE id = ? AND session_id = ?",
                 (record_id, session_id),
@@ -710,8 +764,6 @@ class AttendanceService:
 
             evidence = json.loads(record["evidence_json"] or "{}")
             if mark_present:
-                if student_id is None:  # re-checked inside the lock for -O safety
-                    raise AttendanceError("student_id is required when marking a review record as present.")
                 evidence["resolved_note"] = "Resolved by course representative."
                 evidence["resolved_from_review_record"] = record_id
                 existing = self.conn.execute(
@@ -769,10 +821,10 @@ class AttendanceService:
             if total_count == 0:
                 raise AttendanceError("Process a class video before submitting attendance.")
             enrolled = self.conn.execute(
-                "SELECT COUNT(*) AS c FROM enrollments WHERE course_id = ?",
+                "SELECT COUNT(*) AS enrolled_count FROM enrollments WHERE course_id = ?",
                 (int(session["course_id"]),),
             ).fetchone()
-            if enrolled is not None and int(enrolled["c"]) > 0:
+            if enrolled is not None and int(enrolled["enrolled_count"]) > 0:
                 # Set difference, not counts: a stray record for a non-enrolled
                 # student must not mask a missing enrolled student.
                 missing = self.conn.execute(
