@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -69,17 +70,22 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
     app = FastAPI(title="Klipps", version="0.1.0")
     data_dir = Path(db_path).resolve().parent
     state: dict[str, Any] = {}
+    lock = threading.Lock()
 
     def get_service() -> AttendanceService:
         svc = state.get("service")
-        if svc is None:
-            conn = connect(db_path)
-            init_db(conn)
-            engine = face_engine or InsightFaceEngine()
-            svc = AttendanceService(conn=conn, face_engine=engine, data_dir=data_dir)
-            state["service"] = svc
-            state["conn"] = conn
-        return svc
+        if svc is not None:
+            return svc
+        with lock:
+            svc = state.get("service")
+            if svc is None:
+                conn = connect(db_path)
+                init_db(conn)
+                engine = face_engine or InsightFaceEngine()
+                svc = AttendanceService(conn=conn, face_engine=engine, data_dir=data_dir)
+                state["service"] = svc
+                state["conn"] = conn
+            return svc
 
     @app.on_event("startup")
     def _startup() -> None:
@@ -104,10 +110,11 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
 
     @app.post("/users/{user_id}/face")
     def register_face(user_id: int, actor_user_id: int = Form(...), photo: UploadFile = File(...), svc: AttendanceService = Depends(get_service)):
-        data = photo.file.read()
+        max_bytes = 10 * 1024 * 1024
+        data = photo.file.read(max_bytes + 1)
         if not data:
             raise HTTPException(status_code=400, detail="Photo file is empty.")
-        if len(data) > 10 * 1024 * 1024:
+        if len(data) > max_bytes:
             raise HTTPException(status_code=400, detail="Photo file is too large.")
         return svc.register_face(user_id=user_id, actor_user_id=actor_user_id, image_bytes=data, filename=photo.filename or "face.jpg")
 
@@ -156,10 +163,11 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         match_threshold: float = Form(0.45),
         svc: AttendanceService = Depends(get_service),
     ):
-        data = video.file.read()
+        max_bytes = 200 * 1024 * 1024
+        data = video.file.read(max_bytes + 1)
         if not data:
             raise HTTPException(status_code=400, detail="Video file is empty.")
-        if len(data) > 200 * 1024 * 1024:
+        if len(data) > max_bytes:
             raise HTTPException(status_code=400, detail="Video file is too large.")
         return svc.process_session_video(
             session_id=session_id,

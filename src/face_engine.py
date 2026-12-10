@@ -51,10 +51,17 @@ class InsightFaceEngine:
     def _ensure_app(self):
         if self._app is not None:
             return self._app
-        from insightface.app import FaceAnalysis
+        try:
+            from insightface.app import FaceAnalysis
+        except Exception as exc:  # pragma: no cover - real env dependency
+            raise RuntimeError("InsightFace is not installed. Install project dependencies to use the real engine.") from exc
 
         app = FaceAnalysis(name=self.model_name)
-        app.prepare(ctx_id=0, det_size=self.det_size)
+        # Try GPU first, then fall back to CPU for portable local runs.
+        try:
+            app.prepare(ctx_id=0, det_size=self.det_size)
+        except Exception:
+            app.prepare(ctx_id=-1, det_size=self.det_size)
         self._app = app
         return self._app
 
