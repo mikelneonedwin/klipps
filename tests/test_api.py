@@ -98,6 +98,11 @@ def test_api_end_to_end_flow(tmp_path):
 
     r = client.post(f"/sessions/{session['id']}/records/{review['id']}/resolve", json={"actor_user_id": alice["id"], "mark_present": False})
     assert r.status_code == 200
+    # dismissed unknown detection is recorded as resolved/absent evidence rather than silently dropped
+    resolved_body = r.json()
+    dismissed = [rec for rec in resolved_body["records"] if rec["id"] == review["id"]]
+    assert len(dismissed) == 1
+    assert dismissed[0]["status"] == "absent"
 
     r = client.post(f"/sessions/{session['id']}/submit", json={"actor_user_id": alice["id"]})
     assert r.status_code == 200

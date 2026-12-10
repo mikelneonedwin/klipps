@@ -511,12 +511,16 @@ class AttendanceService:
                 )
                 self.conn.execute("DELETE FROM attendance_records WHERE id = ?", (record_id,))
         else:
+            evidence = json.loads(record["evidence_json"] or "{}")
+            evidence["dismissed_note"] = "Dismissed by course representative."
+            dismissed_status = "absent" if record["student_id"] is not None else "review"
+            # For unknown detections keep the record but mark it dismissed in evidence; for known students mark absent.
             if record["student_id"] is None:
-                # Unknown face detection dismissed as false positive / not a class member.
-                self.conn.execute("DELETE FROM attendance_records WHERE id = ?", (record_id,))
+                self.conn.execute(
+                    "UPDATE attendance_records SET status = 'absent', resolved_by = ?, evidence_json = ? WHERE id = ?",
+                    (actor_user_id, json.dumps(evidence), record_id),
+                )
             else:
-                evidence = json.loads(record["evidence_json"] or "{}")
-                evidence["dismissed_note"] = "Dismissed by course representative; marked absent."
                 self.conn.execute(
                     "UPDATE attendance_records SET status = 'absent', resolved_by = ?, evidence_json = ? WHERE id = ?",
                     (actor_user_id, json.dumps(evidence), record_id),
