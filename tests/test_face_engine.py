@@ -73,10 +73,3 @@ def test_insightface_engine_lazy_init_cpu_fallback_and_detection(monkeypatch):
     assert app.get_calls == 2
     assert len(app.prepare_calls) == 2
 
-
-def test_insightface_engine_extract_embedding_uses_best_detection(monkeypatch):
-    app = _FakeAnalysis(None)
-    _install_fake_insightface(monkeypatch, app)
-    engine = InsightFaceEngine()
-    with pytest.raises(ValueError, match="No face detected"):
-        engine.extract_embedding(np.zeros((8, 8, 3), dtype=np.uint8))

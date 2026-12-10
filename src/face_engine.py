@@ -74,14 +74,6 @@ class InsightFaceEngine:
             results.append(DetectedFace(embedding=normalize_embedding(face.normed_embedding), score=score, bbox=bbox))
         return results
 
-    def extract_embedding(self, image_bgr: np.ndarray) -> np.ndarray:
-        faces = self.detect_faces(image_bgr)
-        if not faces:
-            raise ValueError("No face detected in the image.")
-        # Pick the highest detection score as the registration face.
-        best = max(faces, key=lambda item: item.score)
-        return best.embedding
-
 
 def read_image_bytes(data: bytes) -> np.ndarray:
     array = np.frombuffer(data, dtype=np.uint8)

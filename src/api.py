@@ -205,16 +205,16 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
 
     @app.get("/sessions/{session_id}/summary")
     def get_summary(session_id: int, actor_user_id: int, svc: AttendanceService = Depends(get_service)):
-        svc.assert_can_view_session(session_id=session_id, actor_user_id=actor_user_id)
-        return svc.session_summary(session_id)
+        return svc.session_summary(session_id=session_id, actor_user_id=actor_user_id)
 
     @app.get("/lecturers/{lecturer_id}/sessions")
     def list_lecturer_sessions(
         lecturer_id: int,
+        actor_user_id: int,
         status: Literal["draft", "submitted"] = "submitted",
         svc: AttendanceService = Depends(get_service),
     ):
-        return svc.list_sessions_for_lecturer(lecturer_id=lecturer_id, status=status)
+        return svc.list_sessions_for_lecturer(lecturer_id=lecturer_id, actor_user_id=actor_user_id, status=status)
 
     return app
 

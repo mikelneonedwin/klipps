@@ -75,11 +75,15 @@ def test_api_end_to_end_flow(tmp_path):
     assert r.status_code == 200
     assert r.json()["status"] == "submitted"
 
-    r = client.get(f"/lecturers/{lecturer['id']}/sessions", params={"status": "submitted"})
+    params = {"status": "submitted", "actor_user_id": lecturer["id"]}
+    r = client.get(f"/lecturers/{lecturer['id']}/sessions", params=params)
     assert r.status_code == 200
     sessions = r.json()
     assert len(sessions) == 1
     assert sessions[0]["id"] == session["id"]
+
+    r = client.get(f"/lecturers/{lecturer['id']}/sessions", params={"status": "submitted", "actor_user_id": alice["id"]})
+    assert r.status_code == 403
 
 
 def test_api_session_read_is_scoped(tmp_path):

@@ -461,7 +461,7 @@ class AttendanceService:
         matchable_students: list[dict[str, Any]],
         frame_stride: int,
         threshold: float,
-    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], int]:
+    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
         """Decode sampled frames and collect best matches plus uncertain detections."""
         video_path.write_bytes(video_bytes)
         cap = cv2.VideoCapture(str(video_path))
@@ -509,7 +509,7 @@ class AttendanceService:
             cap.release()
         if processed_frames == 0:
             raise AttendanceError("The uploaded video contained no readable frames.")
-        return present, review_items, processed_frames
+        return present, review_items
 
     def _persist_video_results(
         self,
@@ -595,7 +595,7 @@ class AttendanceService:
                     raise AttendanceError("This session already has attendance records. Resolve or submit the existing session instead of reprocessing it.")
                 enrolled_students = self._load_enrolled_students(course_id=int(session["course_id"]))
                 matchable_students = [s for s in enrolled_students if s["embedding"] is not None]
-                present, review_items, _ = self._scan_video(
+                present, review_items = self._scan_video(
                     video_bytes=video_bytes,
                     video_path=video_path,
                     matchable_students=matchable_students,
@@ -621,34 +621,34 @@ class AttendanceService:
 
     def resolve_review_record(self, *, session_id: int, record_id: int, actor_user_id: int, student_id: int | None, mark_present: bool) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
-        if session["status"] in FINAL_SESSION_STATUSES:
-            raise AttendanceError("Submitted sessions cannot be modified.")
-        record = self.conn.execute(
-            "SELECT * FROM attendance_records WHERE id = ? AND session_id = ?",
-            (record_id, session_id),
-        ).fetchone()
-        if record is None:
-            raise NotFoundError("Attendance record not found.")
-        if record["status"] != "review":
-            raise AttendanceError("Only review records can be resolved.")
-
-        if mark_present:
-            if student_id is None:
-                raise AttendanceError("student_id is required when marking a review record as present.")
-            self._require_student(student_id)
-            if record["student_id"] is not None and int(record["student_id"]) != int(student_id):
-                raise AttendanceError("This review record belongs to a different student. Resolve it for that student.")
-            enrollment = self.conn.execute(
-                "SELECT 1 FROM enrollments WHERE course_id = ? AND student_id = ?",
-                (int(session["course_id"]), student_id),
-            ).fetchone()
-            if enrollment is None:
-                raise AttendanceError("Cannot mark an unenrolled student as present for this course.")
-        elif student_id is not None and record["student_id"] is not None and int(record["student_id"]) != int(student_id):
-            raise AttendanceError("This review record belongs to a different student. Resolve it for that student.")
-
-        evidence = json.loads(record["evidence_json"] or "{}")
         with self.conn.transaction():
+            if session["status"] in FINAL_SESSION_STATUSES:
+                raise AttendanceError("Submitted sessions cannot be modified.")
+            record = self.conn.execute(
+                "SELECT * FROM attendance_records WHERE id = ? AND session_id = ?",
+                (record_id, session_id),
+            ).fetchone()
+            if record is None:
+                raise NotFoundError("Attendance record not found.")
+            if record["status"] != "review":
+                raise AttendanceError("Only review records can be resolved.")
+
+            if mark_present:
+                if student_id is None:
+                    raise AttendanceError("student_id is required when marking a review record as present.")
+                self._require_student(student_id)
+                if record["student_id"] is not None and int(record["student_id"]) != int(student_id):
+                    raise AttendanceError("This review record belongs to a different student. Resolve it for that student.")
+                enrollment = self.conn.execute(
+                    "SELECT 1 FROM enrollments WHERE course_id = ? AND student_id = ?",
+                    (int(session["course_id"]), student_id),
+                ).fetchone()
+                if enrollment is None:
+                    raise AttendanceError("Cannot mark an unenrolled student as present for this course.")
+            elif student_id is not None and record["student_id"] is not None and int(record["student_id"]) != int(student_id):
+                raise AttendanceError("This review record belongs to a different student. Resolve it for that student.")
+
+            evidence = json.loads(record["evidence_json"] or "{}")
             if mark_present:
                 assert student_id is not None
                 evidence["resolved_note"] = "Resolved by course representative."
@@ -687,42 +687,43 @@ class AttendanceService:
 
     def submit_session(self, *, session_id: int, actor_user_id: int) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
-        if session["status"] != "draft":
-            raise AttendanceError("Only draft sessions can be submitted.")
-        counts = self.conn.execute(
-            """
-            SELECT COUNT(*) AS total_count,
-                   SUM(CASE WHEN status = 'review' THEN 1 ELSE 0 END) AS review_count
-            FROM attendance_records WHERE session_id = ?
-            """,
-            (session_id,),
-        ).fetchone()
-        total_count = int(counts["total_count"]) if counts is not None else 0
-        review_count = int(counts["review_count"] or 0) if counts is not None else 0
-        if total_count == 0:
-            raise AttendanceError("Process a class video before submitting attendance.")
-        enrolled = self.conn.execute(
-            "SELECT COUNT(*) AS c FROM enrollments WHERE course_id = ?",
-            (int(session["course_id"]),),
-        ).fetchone()
-        if enrolled is not None and int(enrolled["c"]) > 0:
-            recorded = self.conn.execute(
+        with self.conn.transaction():
+            if session["status"] != "draft":
+                raise AttendanceError("Only draft sessions can be submitted.")
+            counts = self.conn.execute(
                 """
-                SELECT COUNT(DISTINCT student_id) AS c FROM attendance_records
-                WHERE session_id = ? AND student_id IS NOT NULL
+                SELECT COUNT(*) AS total_count,
+                       SUM(CASE WHEN status = 'review' THEN 1 ELSE 0 END) AS review_count
+                FROM attendance_records WHERE session_id = ?
                 """,
                 (session_id,),
             ).fetchone()
-            if recorded is None or int(recorded["c"]) < int(enrolled["c"]):
-                raise AttendanceError("Every enrolled student must have an attendance record before submitting.")
-        if review_count > 0:
-            raise AttendanceError("Resolve all review items before submitting.")
-        with self.conn.transaction():
+            total_count = int(counts["total_count"]) if counts is not None else 0
+            review_count = int(counts["review_count"] or 0) if counts is not None else 0
+            if total_count == 0:
+                raise AttendanceError("Process a class video before submitting attendance.")
+            enrolled = self.conn.execute(
+                "SELECT COUNT(*) AS c FROM enrollments WHERE course_id = ?",
+                (int(session["course_id"]),),
+            ).fetchone()
+            if enrolled is not None and int(enrolled["c"]) > 0:
+                recorded = self.conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT student_id) AS c FROM attendance_records
+                    WHERE session_id = ? AND student_id IS NOT NULL
+                    """,
+                    (session_id,),
+                ).fetchone()
+                if recorded is None or int(recorded["c"]) < int(enrolled["c"]):
+                    raise AttendanceError("Every enrolled student must have an attendance record before submitting.")
+            if review_count > 0:
+                raise AttendanceError("Resolve all review items before submitting.")
             self.conn.execute("UPDATE attendance_sessions SET status = 'submitted' WHERE id = ?", (session_id,))
         return self.get_session(session_id)
 
-    def session_summary(self, session_id: int) -> dict[str, Any]:
+    def session_summary(self, *, session_id: int, actor_user_id: int) -> dict[str, Any]:
         session = self.get_session(session_id)
+        self.assert_can_view_session(session_id=session_id, actor_user_id=actor_user_id, session=session)
         counts: dict[RecordStatus, int] = {"present": 0, "absent": 0, "review": 0}
         for record in session["records"]:
             status = record["status"]
@@ -730,8 +731,16 @@ class AttendanceService:
                 counts[status] += 1
         return {"session_id": session_id, "status": session["status"], "counts": counts}
 
-    def list_sessions_for_lecturer(self, *, lecturer_id: int, status: SessionStatus | None = None) -> list[dict[str, Any]]:
+    def list_sessions_for_lecturer(
+        self,
+        *,
+        lecturer_id: int,
+        actor_user_id: int,
+        status: SessionStatus | None = None,
+    ) -> list[dict[str, Any]]:
         self._require_lecturer(lecturer_id)
+        if int(actor_user_id) != int(lecturer_id):
+            raise PermissionDeniedError("Lecturers can only list sessions for their own courses.")
         query = """
             SELECT s.id
             FROM attendance_sessions s

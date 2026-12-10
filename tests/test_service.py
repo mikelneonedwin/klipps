@@ -144,12 +144,12 @@ def test_resolve_review_and_submit(tmp_path):
     svc.resolve_review_record(session_id=session["id"], record_id=bobby_review["id"], actor_user_id=alice["id"], student_id=bobby["id"], mark_present=False)
     submitted = svc.submit_session(session_id=session["id"], actor_user_id=alice["id"])
     assert submitted["status"] == "submitted"
-    summary = svc.session_summary(session["id"])
+    summary = svc.session_summary(session_id=session["id"], actor_user_id=alice["id"])
     assert summary["counts"]["review"] == 0
     assert summary["counts"]["present"] == 1
     assert summary["counts"]["absent"] == 1
 
-    lecturer_view = svc.list_sessions_for_lecturer(lecturer_id=lecturer["id"], status="submitted")
+    lecturer_view = svc.list_sessions_for_lecturer(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], status="submitted")
     assert len(lecturer_view) == 1
     assert lecturer_view[0]["id"] == session["id"]
 
