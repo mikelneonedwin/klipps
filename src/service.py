@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -179,8 +178,8 @@ class AttendanceService:
             actor = self.conn.execute("SELECT * FROM users WHERE id = ?", (actor_user_id,)).fetchone()
             if actor is None:
                 raise NotFoundError("Actor user not found.")
-            if actor["role"] not in {"lecturer", "student"}:
-                raise PermissionDeniedError("Only registered users can create a course record.")
+            if int(actor_user_id) != int(lecturer_id) or actor["role"] != "lecturer":
+                raise PermissionDeniedError("Only the owning lecturer can create a course.")
         code = code.strip().upper()
         title = title.strip()
         if not code or not title:
@@ -400,7 +399,6 @@ class AttendanceService:
         present: dict[int, dict[str, Any]] = {}
         review_items: list[dict[str, Any]] = []
         frame_index = -1
-        processed_frames = 0
         try:
             while True:
                 ok, frame = cap.read()
@@ -409,7 +407,6 @@ class AttendanceService:
                 frame_index += 1
                 if frame_index % frame_stride != 0:
                     continue
-                processed_frames += 1
                 faces = self.face_engine.detect_faces(frame)
                 for face in faces:
                     student_id, score, note = self._match_face(face.embedding, matchable_students, threshold=match_threshold)
@@ -537,13 +534,9 @@ class AttendanceService:
         else:
             evidence = json.loads(record["evidence_json"] or "{}")
             evidence["dismissed_note"] = "Dismissed by course representative."
-            dismissed_status = "absent" if record["student_id"] is not None else "review"
-            # For unknown detections keep the record but mark it dismissed in evidence; for known students mark absent.
+            # Unknown detections are dismissed as non-matches; enrolled students can be marked absent.
             if record["student_id"] is None:
-                self.conn.execute(
-                    "UPDATE attendance_records SET status = 'absent', resolved_by = ?, evidence_json = ? WHERE id = ?",
-                    (actor_user_id, json.dumps(evidence), record_id),
-                )
+                self.conn.execute("DELETE FROM attendance_records WHERE id = ?", (record_id,))
             else:
                 self.conn.execute(
                     "UPDATE attendance_records SET status = 'absent', resolved_by = ?, evidence_json = ? WHERE id = ?",

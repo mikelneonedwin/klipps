@@ -176,7 +176,7 @@ def test_resolve_review_and_submit(tmp_path):
     summary = svc.session_summary(session["id"])
     assert summary["counts"]["review"] == 0
     assert summary["counts"]["present"] == 1
-    assert summary["counts"]["absent"] == 2
+    assert summary["counts"]["absent"] == 1
 
     lecturer_view = svc.list_sessions_for_lecturer(lecturer_id=lecturer["id"], status="submitted")
     assert len(lecturer_view) == 1
