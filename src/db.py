@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from .domain import SESSION_DRAFT, SESSION_PROCESSING
+
 
 class _LockedCursor:
     """Cursor wrapper that holds the connection lock while rows are fetched."""
@@ -178,5 +180,8 @@ def init_db(conn: LockedConnection) -> None:
     # 'processing' only exists while this process runs inference. Any rows left
     # in that state at startup are stale from a crashed run, so reset them to
     # draft; otherwise the session could never be reprocessed or submitted.
-    conn.execute("UPDATE attendance_sessions SET status = 'draft' WHERE status = 'processing'")
+    conn.execute(
+        "UPDATE attendance_sessions SET status = ? WHERE status = ?",
+        (SESSION_DRAFT, SESSION_PROCESSING),
+    )
     conn.commit()

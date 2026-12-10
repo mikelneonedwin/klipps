@@ -59,10 +59,13 @@ class InsightFaceEngine:
                 raise RuntimeError("InsightFace is not installed. Install project dependencies to use the real engine.") from exc
 
             app = FaceAnalysis(name=self.model_name)
-            # Try GPU first, then fall back to CPU for portable local runs.
+            # Try GPU first, then fall back to CPU for portable local runs. A
+            # failed GPU prepare can leave the app half-initialised, so the CPU
+            # attempt uses a fresh instance.
             try:
                 app.prepare(ctx_id=0, det_size=self.det_size)
             except Exception:
+                app = FaceAnalysis(name=self.model_name)
                 app.prepare(ctx_id=-1, det_size=self.det_size)
             self._app = app
             return self._app

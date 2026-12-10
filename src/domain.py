@@ -15,6 +15,14 @@ RecordStatus = Literal["present", "absent", "review"]
 VALID_ROLES: frozenset[str] = frozenset({"student", "lecturer"})
 FINAL_SESSION_STATUSES: frozenset[str] = frozenset({"submitted"})
 
+SESSION_DRAFT = "draft"
+SESSION_PROCESSING = "processing"
+SESSION_SUBMITTED = "submitted"
+
+RECORD_PRESENT = "present"
+RECORD_ABSENT = "absent"
+RECORD_REVIEW = "review"
+
 # Face matching policy.
 DEFAULT_MATCH_THRESHOLD = 0.45
 AMBIGUITY_MARGIN = 0.05
@@ -22,8 +30,8 @@ DEFAULT_FRAME_STRIDE = 10
 
 # Unknown-detection review queue policy.
 MAX_UNKNOWN_REVIEWS = 100
-BBOX_BUCKET_SIZE = 20
-CONFIDENCE_BUCKET_SIZE = 10
+UNKNOWN_REVIEW_BBOX_BUCKET_SIZE = 20
+UNKNOWN_REVIEW_CONFIDENCE_BUCKET_SIZE = 10
 
 # Upload limits.
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
