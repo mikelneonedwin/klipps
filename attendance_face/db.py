@@ -10,8 +10,8 @@ CREATE TABLE IF NOT EXISTS users (
     email TEXT NOT NULL UNIQUE,
     reg_number TEXT NOT NULL UNIQUE,
     role TEXT NOT NULL CHECK (role IN ('student', 'lecturer')),
-    is_course_rep INTEGER NOT NULL DEFAULT 0,
     face_embedding BLOB,
+    face_photo BLOB,
     face_photo_path TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -23,6 +23,21 @@ CREATE TABLE IF NOT EXISTS courses (
     lecturer_id INTEGER NOT NULL REFERENCES users(id),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(code, title, lecturer_id)
+);
+
+CREATE TABLE IF NOT EXISTS course_representatives (
+    course_id INTEGER NOT NULL REFERENCES courses(id),
+    student_id INTEGER NOT NULL REFERENCES users(id),
+    assigned_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (course_id, student_id)
+);
+
+CREATE TABLE IF NOT EXISTS enrollments (
+    course_id INTEGER NOT NULL REFERENCES courses(id),
+    student_id INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (course_id, student_id)
 );
 
 CREATE TABLE IF NOT EXISTS attendance_sessions (
@@ -50,6 +65,7 @@ CREATE TABLE IF NOT EXISTS attendance_records (
 
 CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
 CREATE INDEX IF NOT EXISTS idx_records_session ON attendance_records(session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_course ON attendance_sessions(course_id);
 """
 
 

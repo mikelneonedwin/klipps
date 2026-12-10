@@ -58,23 +58,42 @@ def test_api_end_to_end_flow(tmp_path):
 
     lecturer = client.post("/users", json={"name": "Lecturer", "email": "lec@example.com", "reg_number": "LEC1", "role": "lecturer"}).json()
     alice = client.post("/users", json={"name": "Alice", "email": "alice@example.com", "reg_number": "STU1", "role": "student"}).json()
+    bobby = client.post("/users", json={"name": "Bobby", "email": "bobby@example.com", "reg_number": "STU2", "role": "student"}).json()
 
-    r = client.post(f"/users/{alice['id']}/face", files={"photo": ("alice.jpg", make_face_image((0, 0, 255)), "image/jpeg")})
+    r = client.post(f"/users/{alice['id']}/face", data={"actor_user_id": str(alice['id'])}, files={"photo": ("alice.jpg", make_face_image((0, 0, 255)), "image/jpeg")})
     assert r.status_code == 200
-    assert r.json()["has_face"] is True
+    body = r.json()
+    assert body["has_face"] is True
+    assert body["has_face_photo"] is True
 
-    r = client.post(f"/lecturers/{lecturer['id']}/course-reps/{alice['id']}")
+    r = client.post(f"/users/{bobby['id']}/face", data={"actor_user_id": str(bobby['id'])}, files={"photo": ("bobby.jpg", make_face_image((0, 255, 0)), "image/jpeg")})
+    assert r.status_code == 200
+
+    course = client.post("/courses", json={"lecturer_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
+    r = client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "student_id": alice["id"]})
+    assert r.status_code == 200
+    r = client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "student_id": bobby["id"]})
+    assert r.status_code == 200
+
+    r = client.post(f"/lecturers/{lecturer['id']}/course-reps/{alice['id']}", json={"course_id": course["id"]})
     assert r.status_code == 200
     assert r.json()["is_course_rep"] is True
 
-    course = client.post("/courses", json={"lecturer_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
-    session = client.post("/sessions", json={"course_id": course["id"], "created_by": alice["id"], "metadata": {"venue": "Lab"}}).json()
+    session = client.post(
+        "/sessions",
+        json={"course_id": course["id"], "created_by": alice["id"], "metadata": {"venue": "Lab", "topic": "Week 1"}},
+    ).json()
 
     video = make_video([10, 30], tmp_path)
-    r = client.post(f"/sessions/{session['id']}/video", files={"video": ("class.mp4", video, "video/mp4")}, data={"frame_stride": "1"})
+    r = client.post(
+        f"/sessions/{session['id']}/video",
+        files={"video": ("class.mp4", video, "video/mp4")},
+        data={"frame_stride": "1", "actor_user_id": str(alice["id"])},
+    )
     assert r.status_code == 200
     body = r.json()
     assert any(rec["status"] == "present" and rec["student_id"] == alice["id"] for rec in body["records"])
+    assert any(rec["status"] == "absent" and rec["student_id"] == bobby["id"] for rec in body["records"])
     review = [rec for rec in body["records"] if rec["status"] == "review"][0]
 
     r = client.post(f"/sessions/{session['id']}/records/{review['id']}/resolve", json={"actor_user_id": alice["id"], "mark_present": False})
@@ -83,3 +102,9 @@ def test_api_end_to_end_flow(tmp_path):
     r = client.post(f"/sessions/{session['id']}/submit", json={"actor_user_id": alice["id"]})
     assert r.status_code == 200
     assert r.json()["status"] == "submitted"
+
+    r = client.get(f"/lecturers/{lecturer['id']}/sessions", params={"status": "submitted"})
+    assert r.status_code == 200
+    sessions = r.json()
+    assert len(sessions) == 1
+    assert sessions[0]["id"] == session["id"]
