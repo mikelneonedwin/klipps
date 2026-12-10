@@ -280,10 +280,10 @@ class AttendanceService:
             raise PermissionDeniedError("Only the assigned course representative can create an attendance session for this course.")
 
         payload = dict(metadata or {})
-        # Course rep sets session metadata; course code/title come from the selected course.
+        # Course rep sets session metadata, including course name/title labels for this session.
+        payload.setdefault("course_name", payload.get("course_title") or course["title"])
+        payload.setdefault("course_title", course["title"])
         payload["course_code"] = course["code"]
-        payload["course_title"] = course["title"]
-        payload.setdefault("course_name", course["title"])
         cur = self.conn.execute(
             "INSERT INTO attendance_sessions (course_id, created_by, metadata_json) VALUES (?, ?, ?)",
             (int(course["id"]), created_by, json.dumps(payload)),

@@ -32,6 +32,14 @@ class LockedConnection:
         with self._lock:
             return self._conn.close()
 
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._lock.release()
+        return False
+
     @property
     def row_factory(self):
         return self._conn.row_factory
