@@ -68,6 +68,7 @@ class CreateSessionRequest(BaseModel):
     course_id: int | None = None
     course_code: str | None = None
     course_title: str | None = None
+    course_name: str | None = None
     lecturer_id: int | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -158,6 +159,7 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
             course_id=payload.course_id,
             course_code=payload.course_code,
             course_title=payload.course_title,
+            course_name=payload.course_name,
             lecturer_id=payload.lecturer_id,
             metadata=payload.metadata,
         )

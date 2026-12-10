@@ -195,6 +195,54 @@ def test_course_rep_sets_session_course_name_and_title(tmp_path):
     assert renamed["title"] == "Renamed"
 
 
+def test_top_level_course_labels_are_used(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer = svc.create_user(name="Lecturer", email="lecturer@example.com", reg_number="LEC001", role="lecturer")
+    alice = svc.create_user(name="Alice", email="alice@example.com", reg_number="STU001", role="student")
+    course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
+    svc.assign_course_rep(lecturer_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
+
+    session = svc.create_attendance_session(
+        created_by=alice["id"],
+        course_id=course["id"],
+        course_name="Computing I",
+        course_title="Algorithms",
+        metadata={"week": 2},
+    )
+    assert session["course_name"] == "Computing I"
+    assert session["course_title"] == "Algorithms"
+
+
+def test_submit_requires_every_enrolled_student_recorded(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer, alice, bobby, course, session = seed_basic(svc)
+    # Remove bobby so only alice is enrolled, then record only an unknown face.
+    svc.conn.execute("DELETE FROM enrollments WHERE course_id = ? AND student_id = ?", (course["id"], bobby["id"]))
+    svc.conn.commit()
+    video = make_video([30], tmp_path)
+    result = svc.process_session_video(session_id=session["id"], actor_user_id=alice["id"], video_bytes=video, frame_stride=1)
+    for record in result["records"]:
+        if record["status"] == "review":
+            svc.resolve_review_record(
+                session_id=session["id"],
+                record_id=record["id"],
+                actor_user_id=alice["id"],
+                student_id=None,
+                mark_present=False,
+            )
+    # Remove the enrolled student's record but keep a non-review row so the
+    # session is not treated as unprocessed.
+    svc.conn.execute("DELETE FROM attendance_records WHERE session_id = ? AND student_id IS NOT NULL", (session["id"],))
+    svc.conn.execute(
+        "INSERT INTO attendance_records (session_id, student_id, status, evidence_json) VALUES (?, NULL, 'absent', '{}')",
+        (session["id"],),
+    )
+    svc.conn.commit()
+    # One enrolled student (alice) has no record at all, so submission is blocked.
+    with pytest.raises(AttendanceError, match="Every enrolled student"):
+        svc.submit_session(session_id=session["id"], actor_user_id=alice["id"])
+
+
 def test_session_read_is_scoped(tmp_path):
     svc = make_service(tmp_path)
     lecturer, alice, bobby, course, session = seed_basic(svc)

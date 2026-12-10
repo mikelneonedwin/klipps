@@ -137,19 +137,7 @@ class AttendanceService:
         return self.get_user(int(cur.lastrowid))
 
     def get_user(self, user_id: int) -> dict[str, Any]:
-        row = self._require_user(user_id)
-        data = dict(row)
-        rep_rows = self.conn.execute(
-            "SELECT course_id FROM course_representatives WHERE student_id = ? ORDER BY course_id",
-            (user_id,),
-        ).fetchall()
-        data["course_rep_course_ids"] = [int(r["course_id"]) for r in rep_rows]
-        data["is_course_rep"] = bool(data["course_rep_course_ids"])
-        data["has_face"] = data["face_embedding"] is not None
-        data["has_face_photo"] = data["face_photo"] is not None
-        data.pop("face_embedding", None)
-        data.pop("face_photo", None)
-        return data
+        return self._shape_user(self._require_user(user_id))
 
     def list_users(self, *, role: Role | None = None) -> list[dict[str, Any]]:
         query = "SELECT * FROM users"
@@ -203,6 +191,7 @@ class AttendanceService:
         tmp_path.write_bytes(image_bytes)
         try:
             with self.conn.transaction():
+                tmp_path.replace(photo_path)
                 self.conn.execute(
                     "UPDATE users SET face_embedding = ?, face_photo = ?, face_photo_path = ? WHERE id = ?",
                     (_encode_embedding(embedding), sqlite3.Binary(image_bytes), str(photo_path), user_id),
@@ -211,7 +200,6 @@ class AttendanceService:
             if tmp_path.exists():
                 tmp_path.unlink()
             raise
-        tmp_path.replace(photo_path)
         if old_photo_path and old_photo_path != photo_path and old_photo_path.exists():
             old_photo_path.unlink()
         return self.get_user(user_id)
@@ -294,6 +282,7 @@ class AttendanceService:
         course_id: int | None = None,
         course_code: str | None = None,
         course_title: str | None = None,
+        course_name: str | None = None,
         lecturer_id: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -326,8 +315,16 @@ class AttendanceService:
         )
 
         payload = dict(metadata or {})
-        course_title_value = payload.get("course_title") or course["title"]
-        course_name_value = payload.get("course_name") or course_title_value
+        course_title_value = (
+            payload.get("course_title")
+            or (course_title.strip() if course_title else None)
+            or course["title"]
+        )
+        course_name_value = (
+            payload.get("course_name")
+            or (course_name.strip() if course_name else None)
+            or course_title_value
+        )
         payload["course_name"] = course_name_value
         payload["course_title"] = course_title_value
         payload["course_code"] = course["code"]
@@ -704,6 +701,20 @@ class AttendanceService:
         review_count = int(counts["review_count"] or 0) if counts is not None else 0
         if total_count == 0:
             raise AttendanceError("Process a class video before submitting attendance.")
+        enrolled = self.conn.execute(
+            "SELECT COUNT(*) AS c FROM enrollments WHERE course_id = ?",
+            (int(session["course_id"]),),
+        ).fetchone()
+        if enrolled is not None and int(enrolled["c"]) > 0:
+            recorded = self.conn.execute(
+                """
+                SELECT COUNT(DISTINCT student_id) AS c FROM attendance_records
+                WHERE session_id = ? AND student_id IS NOT NULL
+                """,
+                (session_id,),
+            ).fetchone()
+            if recorded is None or int(recorded["c"]) < int(enrolled["c"]):
+                raise AttendanceError("Every enrolled student must have an attendance record before submitting.")
         if review_count > 0:
             raise AttendanceError("Resolve all review items before submitting.")
         with self.conn.transaction():
