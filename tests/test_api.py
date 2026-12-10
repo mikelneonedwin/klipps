@@ -69,7 +69,7 @@ def test_api_end_to_end_flow(tmp_path):
     r = client.post(f"/users/{bobby['id']}/face", data={"actor_user_id": str(bobby['id'])}, files={"photo": ("bobby.jpg", make_face_image((0, 255, 0)), "image/jpeg")})
     assert r.status_code == 200
 
-    course = client.post("/courses", json={"lecturer_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
+    course = client.post("/courses", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
     r = client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "student_id": alice["id"]})
     assert r.status_code == 200
     r = client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "student_id": bobby["id"]})

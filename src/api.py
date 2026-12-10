@@ -21,7 +21,7 @@ class CreateUserRequest(BaseModel):
 
 class CreateCourseRequest(BaseModel):
     lecturer_id: int
-    actor_user_id: int | None = None
+    actor_user_id: int
     code: str = Field(min_length=1)
     title: str = Field(min_length=1)
 
@@ -68,13 +68,22 @@ class ApproveSessionRequest(BaseModel):
 def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | None = None) -> FastAPI:
     app = FastAPI(title="Klipps", version="0.1.0")
     data_dir = Path(db_path).resolve().parent
-    conn = connect(db_path)
-    init_db(conn)
-    engine = face_engine or InsightFaceEngine()
-    service = AttendanceService(conn=conn, face_engine=engine, data_dir=data_dir)
+    state: dict[str, Any] = {}
 
     def get_service() -> AttendanceService:
-        return service
+        svc = state.get("service")
+        if svc is None:
+            conn = connect(db_path)
+            init_db(conn)
+            engine = face_engine or InsightFaceEngine()
+            svc = AttendanceService(conn=conn, face_engine=engine, data_dir=data_dir)
+            state["service"] = svc
+            state["conn"] = conn
+        return svc
+
+    @app.on_event("startup")
+    def _startup() -> None:
+        get_service()
 
     @app.exception_handler(AttendanceError)
     def handle_attendance_error(_, exc: AttendanceError):

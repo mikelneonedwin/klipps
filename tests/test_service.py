@@ -79,7 +79,7 @@ def seed_basic(svc: AttendanceService):
     bobby = svc.create_user(name="Bobby", email="bobby@example.com", reg_number="STU002", role="student")
     svc.register_face(user_id=alice["id"], actor_user_id=alice["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.jpg")
     svc.register_face(user_id=bobby["id"], actor_user_id=bobby["id"], image_bytes=make_face_image((0, 255, 0)), filename="bobby.jpg")
-    course = svc.create_course(lecturer_id=lecturer["id"], code="CSC101", title="Intro to CS")
+    course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
     svc.enroll_student(lecturer_id=lecturer["id"], course_id=course["id"], student_id=alice["id"])
     svc.enroll_student(lecturer_id=lecturer["id"], course_id=course["id"], student_id=bobby["id"])
     svc.assign_course_rep(lecturer_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
@@ -107,7 +107,7 @@ def test_only_lecturer_can_assign_course_rep(tmp_path):
     lecturer = svc.create_user(name="Lecturer", email="lecturer@example.com", reg_number="LEC001", role="lecturer")
     alice = svc.create_user(name="Alice", email="alice@example.com", reg_number="STU001", role="student")
     bobby = svc.create_user(name="Bobby", email="bobby@example.com", reg_number="STU002", role="student")
-    course = svc.create_course(lecturer_id=lecturer["id"], code="CSC101", title="Intro to CS")
+    course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
 
     updated = svc.assign_course_rep(lecturer_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
     assert updated["is_course_rep"] is True
@@ -197,7 +197,7 @@ def test_course_rep_must_be_assigned_for_course(tmp_path):
     svc = make_service(tmp_path)
     lecturer = svc.create_user(name="Lecturer", email="lecturer@example.com", reg_number="LEC001", role="lecturer")
     alice = svc.create_user(name="Alice", email="alice@example.com", reg_number="STU001", role="student")
-    course = svc.create_course(lecturer_id=lecturer["id"], code="CSC101", title="Intro to CS")
+    course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
     try:
         svc.create_attendance_session(course_id=course["id"], created_by=alice["id"], metadata={})
         assert False, "expected permission error"
@@ -209,7 +209,7 @@ def test_course_rep_can_create_session_with_course_metadata(tmp_path):
     svc = make_service(tmp_path)
     lecturer = svc.create_user(name="Lecturer", email="lecturer@example.com", reg_number="LEC001", role="lecturer")
     alice = svc.create_user(name="Alice", email="alice@example.com", reg_number="STU001", role="student")
-    course = svc.create_course(lecturer_id=lecturer["id"], code="CSC101", title="Intro to CS")
+    course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
     svc.assign_course_rep(lecturer_id=lecturer["id"], student_id=alice["id"], course_id=course["id"], is_course_rep=True)
 
     session = svc.create_attendance_session(

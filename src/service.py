@@ -176,16 +176,15 @@ class AttendanceService:
         self.conn.commit()
         return {"course_id": course_id, "student_id": student_id, "enrolled": True}
 
-    def create_course(self, *, lecturer_id: int, code: str, title: str, actor_user_id: int | None = None) -> dict[str, Any]:
+    def create_course(self, *, lecturer_id: int, code: str, title: str, actor_user_id: int) -> dict[str, Any]:
         lecturer = self.conn.execute("SELECT * FROM users WHERE id = ?", (lecturer_id,)).fetchone()
         if lecturer is None or lecturer["role"] != "lecturer":
             raise PermissionDeniedError("A valid lecturer is required for a course.")
-        if actor_user_id is not None:
-            actor = self.conn.execute("SELECT * FROM users WHERE id = ?", (actor_user_id,)).fetchone()
-            if actor is None:
-                raise NotFoundError("Actor user not found.")
-            if int(actor_user_id) != int(lecturer_id) or actor["role"] != "lecturer":
-                raise PermissionDeniedError("Only the owning lecturer can create a course.")
+        actor = self.conn.execute("SELECT * FROM users WHERE id = ?", (actor_user_id,)).fetchone()
+        if actor is None:
+            raise NotFoundError("Actor user not found.")
+        if int(actor_user_id) != int(lecturer_id) or actor["role"] != "lecturer":
+            raise PermissionDeniedError("Only the owning lecturer can create a course.")
         code = code.strip().upper()
         title = title.strip()
         if not code or not title:
@@ -281,10 +280,10 @@ class AttendanceService:
             raise PermissionDeniedError("Only the assigned course representative can create an attendance session for this course.")
 
         payload = dict(metadata or {})
-        # Course rep sets session metadata; course code/title are included as session parameters.
-        payload.setdefault("course_code", course["code"])
-        payload.setdefault("course_title", course["title"])
-        payload.setdefault("course_name", payload.get("course_title"))
+        # Course rep sets session metadata; course code/title come from the selected course.
+        payload["course_code"] = course["code"]
+        payload["course_title"] = course["title"]
+        payload.setdefault("course_name", course["title"])
         cur = self.conn.execute(
             "INSERT INTO attendance_sessions (course_id, created_by, metadata_json) VALUES (?, ?, ?)",
             (int(course["id"]), created_by, json.dumps(payload)),
@@ -409,104 +408,105 @@ class AttendanceService:
         video_path.write_bytes(video_bytes)
 
         cap = cv2.VideoCapture(str(video_path))
-        if not cap.isOpened():
-            raise AttendanceError("Could not open the uploaded video.")
-
         enrolled_students = self._load_enrolled_students(course_id=int(session["course_id"]))
         matchable_students = [s for s in enrolled_students if s["embedding"] is not None]
         present: dict[int, dict[str, Any]] = {}
         review_items: list[dict[str, Any]] = []
         frame_index = -1
         processed_frames = 0
-        detected_face_count = 0
         try:
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                frame_index += 1
-                if frame_index % frame_stride != 0:
-                    continue
-                processed_frames += 1
-                faces = self.face_engine.detect_faces(frame)
-                detected_face_count += len(faces)
-                for face in faces:
-                    student_id, score, note = self._match_face(face.embedding, matchable_students, threshold=match_threshold)
-                    evidence = {
-                        "frame_index": frame_index,
-                        "bbox": [round(x, 2) for x in face.bbox],
-                        "det_score": round(face.score, 4),
-                    }
-                    if student_id is None:
-                        review_items.append(
-                            {
-                                "student_id": None,
-                                "status": "review",
-                                "confidence": score,
-                                "evidence": {**evidence, "note": note},
-                            }
-                        )
+            try:
+                if not cap.isOpened():
+                    raise AttendanceError("Could not open the uploaded video.")
+                while True:
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    frame_index += 1
+                    if frame_index % frame_stride != 0:
                         continue
-                    existing = present.get(student_id)
-                    if existing is None or score > float(existing["confidence"]):
-                        present[student_id] = {
-                            "student_id": student_id,
-                            "status": "present",
-                            "confidence": score,
-                            "evidence": evidence,
+                    processed_frames += 1
+                    faces = self.face_engine.detect_faces(frame)
+                    for face in faces:
+                        student_id, score, note = self._match_face(face.embedding, matchable_students, threshold=match_threshold)
+                        evidence = {
+                            "frame_index": frame_index,
+                            "bbox": [round(x, 2) for x in face.bbox],
+                            "det_score": round(face.score, 4),
                         }
-        finally:
-            cap.release()
+                        if student_id is None:
+                            review_items.append(
+                                {
+                                    "student_id": None,
+                                    "status": "review",
+                                    "confidence": score,
+                                    "evidence": {**evidence, "note": note},
+                                }
+                            )
+                            continue
+                        existing = present.get(student_id)
+                        if existing is None or score > float(existing["confidence"]):
+                            present[student_id] = {
+                                "student_id": student_id,
+                                "status": "present",
+                                "confidence": score,
+                                "evidence": evidence,
+                            }
+            finally:
+                cap.release()
 
-        if processed_frames == 0:
-            raise AttendanceError("The uploaded video contained no readable frames.")
-        if detected_face_count == 0:
-            raise AttendanceError("No faces were detected in the uploaded video. Upload a clearer class video for review.")
+            if processed_frames == 0:
+                raise AttendanceError("The uploaded video contained no readable frames.")
 
-        for student in enrolled_students:
-            if student["embedding"] is None:
-                self.conn.execute(
-                    "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, ?, 'review', NULL, ?)",
-                    (session_id, int(student["id"]), json.dumps({"note": "Enrolled student has no registered face photo/embedding; manual review required."})),
+            for student in enrolled_students:
+                if student["embedding"] is None:
+                    self.conn.execute(
+                        "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, ?, 'review', NULL, ?)",
+                        (session_id, int(student["id"]), json.dumps({"note": "Enrolled student has no registered face photo/embedding; manual review required."})),
+                    )
+                    continue
+                record = present.get(int(student["id"]))
+                if record is None:
+                    self.conn.execute(
+                        "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, ?, 'review', NULL, ?)",
+                        (session_id, int(student["id"]), json.dumps({"note": "Enrolled student was not confidently identified in the video; manual review required."})),
+                    )
+                else:
+                    self.conn.execute(
+                        "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, ?, 'present', ?, ?)",
+                        (session_id, int(student["id"]), float(record["confidence"]), json.dumps(record["evidence"])),
+                    )
+
+            # Dedupe obvious duplicate unknown detections by rounded bbox+score bucket to avoid noisy review lists.
+            seen_review: set[tuple[int, int, int, int, int]] = set()
+            for item in review_items:
+                bbox = item["evidence"].get("bbox", [0, 0, 0, 0])
+                key = (
+                    int(round(float(bbox[0]) / 20)),
+                    int(round(float(bbox[1]) / 20)),
+                    int(round(float(bbox[2]) / 20)),
+                    int(round(float(bbox[3]) / 20)),
+                    int(round(float(item["confidence"]) * 10)),
                 )
-                continue
-            record = present.get(int(student["id"]))
-            if record is None:
+                if key in seen_review:
+                    continue
+                seen_review.add(key)
                 self.conn.execute(
-                    "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, ?, 'review', NULL, ?)",
-                    (session_id, int(student["id"]), json.dumps({"note": "Enrolled student was not confidently identified in the video; manual review required."})),
-                )
-            else:
-                self.conn.execute(
-                    "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, ?, 'present', ?, ?)",
-                    (session_id, int(student["id"]), float(record["confidence"]), json.dumps(record["evidence"])),
+                    "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, NULL, 'review', ?, ?)",
+                    (session_id, float(item["confidence"]), json.dumps(item["evidence"])),
                 )
 
-        # Dedupe obvious duplicate unknown detections by rounded bbox+score bucket to avoid noisy review lists.
-        seen_review: set[tuple[int, int, int, int, int]] = set()
-        for item in review_items:
-            bbox = item["evidence"].get("bbox", [0, 0, 0, 0])
-            key = (
-                int(round(float(bbox[0]) / 20)),
-                int(round(float(bbox[1]) / 20)),
-                int(round(float(bbox[2]) / 20)),
-                int(round(float(bbox[3]) / 20)),
-                int(round(float(item["confidence"]) * 10)),
-            )
-            if key in seen_review:
-                continue
-            seen_review.add(key)
             self.conn.execute(
-                "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, NULL, 'review', ?, ?)",
-                (session_id, float(item["confidence"]), json.dumps(item["evidence"])),
+                "UPDATE attendance_sessions SET video_path = ?, status = 'draft' WHERE id = ?",
+                (str(video_path), session_id),
             )
-
-        self.conn.execute(
-            "UPDATE attendance_sessions SET video_path = ?, status = 'draft' WHERE id = ?",
-            (str(video_path), session_id),
-        )
-        self.conn.commit()
-        return self.get_session(session_id)
+            self.conn.commit()
+            return self.get_session(session_id)
+        except Exception:
+            self.conn.rollback()
+            if video_path.exists():
+                video_path.unlink()
+            raise
 
     def resolve_review_record(self, *, session_id: int, record_id: int, actor_user_id: int, student_id: int | None, mark_present: bool) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
@@ -527,6 +527,8 @@ class AttendanceService:
             student = self.conn.execute("SELECT * FROM users WHERE id = ? AND role = 'student'", (student_id,)).fetchone()
             if student is None:
                 raise NotFoundError("Student not found.")
+            if record["student_id"] is not None and int(record["student_id"]) != int(student_id):
+                raise AttendanceError("This review record belongs to a different student. Resolve it for that student.")
             enrollment = self.conn.execute(
                 "SELECT 1 FROM enrollments WHERE course_id = ? AND student_id = ?",
                 (int(session["course_id"]), student_id),
@@ -573,6 +575,8 @@ class AttendanceService:
 
     def submit_session(self, *, session_id: int, actor_user_id: int) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
+        if session["status"] != "draft":
+            raise AttendanceError("Only draft sessions can be submitted.")
         counts = self.conn.execute(
             """
             SELECT
