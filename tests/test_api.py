@@ -87,6 +87,22 @@ def test_api_end_to_end_flow(tmp_path):
     assert r.status_code == 403
 
 
+def test_assign_course_rep_requires_matching_actor(tmp_path):
+    app = create_app(db_path=tmp_path / "attendance.db", face_engine=FakeFaceEngine())
+    client = TestClient(app)
+
+    lecturer = client.post("/users", json={"name": "Lecturer", "email": "lec@example.com", "reg_number": "LEC1", "role": "lecturer"}).json()
+    other = client.post("/users", json={"name": "Other", "email": "other@example.com", "reg_number": "LEC2", "role": "lecturer"}).json()
+    student = client.post("/users", json={"name": "Alice", "email": "alice@example.com", "reg_number": "STU1", "role": "student"}).json()
+    course = client.post("/courses", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
+
+    r = client.post(
+        f"/lecturers/{lecturer['id']}/course-reps/{student['id']}",
+        json={"course_id": course["id"], "actor_user_id": other["id"]},
+    )
+    assert r.status_code == 403
+
+
 def test_api_session_read_is_scoped(tmp_path):
     app = create_app(db_path=tmp_path / "attendance.db", face_engine=FakeFaceEngine())
     client = TestClient(app)
