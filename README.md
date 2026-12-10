@@ -9,8 +9,8 @@ Prototype attendance system that uses InsightFace embeddings to identify student
 - Lets a lecturer create courses, enroll students (with an actor check matching the owning lecturer), and assign a representative for a specific course.
 - Lets an assigned course representative create an attendance session, set the course name and title for that session along with other metadata, and rely on SQLite for the automatic session date. The canonical course record remains lecturer-owned.
 - Processes the video with InsightFace (`FaceAnalysis`) to detect faces and compare embeddings against enrolled student faces for that course.
-- Marks confident matches as present and flags unknown, low-confidence, or unseen enrolled students for review. The review queue deduplicates obvious repeated detections and is capped at a predictable size.
-- Lets the course representative resolve flagged items and submit the attendance. Lecturers can list submitted sessions for their courses. Reading a session is scoped to its lecturer or assigned representative.
+- Marks confident matches as present, records enrolled students who were never detected as absent, and flags unknown detections, low-confidence matches, and enrolled students without a face photo for review. The review queue deduplicates obvious repeated detections and is capped at a predictable size.
+- Lets the course representative resolve flagged items, flip an absent record back to present when the video missed a student, and submit the attendance. Lecturers can list submitted sessions for their courses. Reading a session is scoped to its lecturer or assigned representative.
 
 ## Project layout
 

@@ -57,7 +57,7 @@ def test_api_end_to_end_flow(tmp_path):
     assert any(rec["status"] == "present" and rec["student_id"] == alice["id"] for rec in body["records"])
     bobby_rows = [rec for rec in body["records"] if rec["student_id"] == bobby["id"]]
     assert len(bobby_rows) == 1
-    assert bobby_rows[0]["status"] == "review"
+    assert bobby_rows[0]["status"] == "absent"
 
     unknown_reviews = [rec for rec in body["records"] if rec["status"] == "review" and rec["student_id"] is None]
     assert len(unknown_reviews) == 1
@@ -68,8 +68,11 @@ def test_api_end_to_end_flow(tmp_path):
     dismissed = [rec for rec in resolved_body["records"] if rec["id"] == unknown_review["id"]]
     assert dismissed == []
 
-    bobby_review = [rec for rec in resolved_body["records"] if rec["student_id"] == bobby["id"] and rec["status"] == "review"][0]
-    r = client.post(f"/sessions/{session['id']}/records/{bobby_review['id']}/resolve", json={"actor_user_id": alice["id"], "mark_present": False})
+    bobby_absent = [rec for rec in resolved_body["records"] if rec["student_id"] == bobby["id"] and rec["status"] == "absent"][0]
+    r = client.post(
+        f"/sessions/{session['id']}/records/{bobby_absent['id']}/resolve",
+        json={"actor_user_id": alice["id"], "student_id": bobby["id"], "mark_present": True},
+    )
     assert r.status_code == 200
 
     r = client.post(f"/sessions/{session['id']}/submit", json={"actor_user_id": alice["id"]})
