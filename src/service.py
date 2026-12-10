@@ -610,25 +610,26 @@ class AttendanceService:
             raise AttendanceError("Submitted sessions cannot be reprocessed.")
         if frame_stride < 1:
             raise AttendanceError("frame_stride must be at least 1.")
-        if frame_stride > DEFAULT_FRAME_STRIDE:
-            raise AttendanceError(f"frame_stride cannot exceed {DEFAULT_FRAME_STRIDE}; the rep cannot weaken sampling policy.")
         match_threshold = _validate_match_threshold(match_threshold)
-        if match_threshold < DEFAULT_MATCH_THRESHOLD:
-            raise AttendanceError(f"match_threshold cannot be below {DEFAULT_MATCH_THRESHOLD}; the rep cannot weaken the confidence policy.")
 
         video_path = self.videos_dir / f"session_{session_id}_{Path(filename).name}"
         # Claim the session atomically before inference. Inference (OpenCV decode
         # plus InsightFace) is slow, so it must not run while the DB lock is held.
         with self.conn.transaction():
-            # A draft session is editable: reprocessing replaces its records so a
-            # student enrolled after the first upload can be included. Once the
-            # session is submitted it can no longer be reprocessed.
-            claimed = self.conn.execute(
+            # A draft session can be reprocessed to include a student enrolled
+            # after the first upload, but only before the rep has resolved any
+            # reviews. Once resolutions exist, reprocessing would silently
+            # discard the rep's decisions, so require submission instead.
+            resolved = self.conn.execute(
+                "SELECT 1 FROM attendance_records WHERE session_id = ? AND resolved_by IS NOT NULL LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if resolved is not None:
+                raise AttendanceError("Resolved reviews exist. Submit this session instead of reprocessing it.")
+            self.conn.execute(
                 "UPDATE attendance_sessions SET video_path = ? WHERE id = ? AND status = 'draft'",
                 (str(video_path), session_id),
             )
-            if claimed.rowcount != 1:
-                raise AttendanceError("Only draft sessions can be reprocessed.")
             self.conn.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
             enrolled_students = self._load_enrolled_students(course_id=int(session["course_id"]))
 
