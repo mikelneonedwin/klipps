@@ -253,11 +253,11 @@ class AttendanceService:
             message="Lecturers can only enroll students in their own courses.",
         )
         self._require_student(student_id)
-        existing = self.conn.execute(
-            "SELECT 1 FROM enrollments WHERE course_id = ? AND student_id = ?", (course_id, student_id)
-        ).fetchone()
-        if existing is None:
-            with self.conn.transaction():
+        with self.conn.transaction():
+            existing = self.conn.execute(
+                "SELECT 1 FROM enrollments WHERE course_id = ? AND student_id = ?", (course_id, student_id)
+            ).fetchone()
+            if existing is None:
                 self.conn.execute("INSERT INTO enrollments (course_id, student_id) VALUES (?, ?)", (course_id, student_id))
         return {"course_id": course_id, "student_id": student_id, "enrolled": existing is None}
 
@@ -612,25 +612,25 @@ class AttendanceService:
             raise AttendanceError("frame_stride must be at least 1.")
         match_threshold = _validate_match_threshold(match_threshold)
 
-        video_path = self.videos_dir / f"session_{session_id}_{Path(filename).name}"
-        # Claim the session atomically before inference. Inference (OpenCV decode
-        # plus InsightFace) is slow, so it must not run while the DB lock is held.
+        old_video_path = session["video_path"]
+        digest = hashlib.sha256(video_bytes).hexdigest()[:12]
+        video_path = self.videos_dir / f"session_{session_id}_{digest}{Path(filename).suffix or '.mp4'}"
+        # Claim by status only. Inference is slow and must not hold the DB lock,
+        # so the prior records and video path stay untouched until the final
+        # atomic write. A failed reprocess therefore loses nothing.
         with self.conn.transaction():
-            # A draft session can be reprocessed to include a student enrolled
-            # after the first upload, but only before the rep has resolved any
-            # reviews. Once resolutions exist, reprocessing would silently
-            # discard the rep's decisions, so require submission instead.
             resolved = self.conn.execute(
                 "SELECT 1 FROM attendance_records WHERE session_id = ? AND resolved_by IS NOT NULL LIMIT 1",
                 (session_id,),
             ).fetchone()
             if resolved is not None:
                 raise AttendanceError("Resolved reviews exist. Submit this session instead of reprocessing it.")
-            self.conn.execute(
-                "UPDATE attendance_sessions SET video_path = ? WHERE id = ? AND status = 'draft'",
-                (str(video_path), session_id),
+            claimed = self.conn.execute(
+                "UPDATE attendance_sessions SET status = 'processing' WHERE id = ? AND status = 'draft'",
+                (session_id,),
             )
-            self.conn.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
+            if claimed.rowcount != 1:
+                raise AttendanceError("This session is being processed or is no longer a draft.")
             enrolled_students = self._load_enrolled_students(course_id=int(session["course_id"]))
 
         matchable_students = [s for s in enrolled_students if s["embedding"] is not None]
@@ -643,6 +643,7 @@ class AttendanceService:
                 threshold=match_threshold,
             )
             with self.conn.transaction():
+                self.conn.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
                 self._persist_video_results(
                     session_id=session_id,
                     enrolled_students=enrolled_students,
@@ -650,16 +651,15 @@ class AttendanceService:
                     review_items=review_items,
                 )
                 self.conn.execute(
-                    "UPDATE attendance_sessions SET status = 'draft' WHERE id = ?",
-                    (session_id,),
+                    "UPDATE attendance_sessions SET video_path = ?, status = 'draft' WHERE id = ?",
+                    (str(video_path), session_id),
                 )
         except Exception:
             with self.conn.transaction():
-                self.conn.execute("UPDATE attendance_sessions SET video_path = NULL WHERE id = ?", (session_id,))
+                self.conn.execute("UPDATE attendance_sessions SET status = 'draft' WHERE id = ?", (session_id,))
             if video_path.exists():
                 video_path.unlink()
             raise
-        old_video_path = session["video_path"]
         if old_video_path and old_video_path != str(video_path):
             stale = Path(old_video_path)
             if stale.exists():
@@ -669,7 +669,10 @@ class AttendanceService:
     def resolve_review_record(self, *, session_id: int, record_id: int, actor_user_id: int, student_id: int | None, mark_present: bool) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
         with self.conn.transaction():
-            if session["status"] in FINAL_SESSION_STATUSES:
+            current = self.conn.execute(
+                "SELECT status FROM attendance_sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if current is None or current["status"] in FINAL_SESSION_STATUSES:
                 raise AttendanceError("Submitted sessions cannot be modified.")
             record = self.conn.execute(
                 "SELECT * FROM attendance_records WHERE id = ? AND session_id = ?",
@@ -736,7 +739,12 @@ class AttendanceService:
     def submit_session(self, *, session_id: int, actor_user_id: int) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
         with self.conn.transaction():
-            if session["status"] != "draft":
+            # Re-read status inside the lock so a concurrent submit cannot be
+            # missed between the permission check and this transaction.
+            current = self.conn.execute(
+                "SELECT status FROM attendance_sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if current is None or current["status"] != "draft":
                 raise AttendanceError("Only draft sessions can be submitted.")
             counts = self.conn.execute(
                 """
@@ -755,14 +763,22 @@ class AttendanceService:
                 (int(session["course_id"]),),
             ).fetchone()
             if enrolled is not None and int(enrolled["c"]) > 0:
-                recorded = self.conn.execute(
+                # Set difference, not counts: a stray record for a non-enrolled
+                # student must not mask a missing enrolled student.
+                missing = self.conn.execute(
                     """
-                    SELECT COUNT(DISTINCT student_id) AS c FROM attendance_records
-                    WHERE session_id = ? AND student_id IS NOT NULL
+                    SELECT e.student_id
+                    FROM enrollments e
+                    WHERE e.course_id = ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM attendance_records r
+                          WHERE r.session_id = ? AND r.student_id = e.student_id
+                      )
+                    LIMIT 1
                     """,
-                    (session_id,),
+                    (int(session["course_id"]), session_id),
                 ).fetchone()
-                if recorded is None or int(recorded["c"]) < int(enrolled["c"]):
+                if missing is not None:
                     raise AttendanceError("Every enrolled student must have an attendance record before submitting.")
             if review_count > 0:
                 raise AttendanceError("Resolve all review items before submitting.")

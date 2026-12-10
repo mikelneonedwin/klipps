@@ -141,7 +141,7 @@ CREATE TABLE IF NOT EXISTS attendance_sessions (
     course_name TEXT,
     course_title TEXT,
     video_path TEXT,
-    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'submitted')),
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'processing', 'submitted')),
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );

@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Literal
 
 Role = Literal["student", "lecturer"]
-SessionStatus = Literal["draft", "submitted"]
+SessionStatus = Literal["draft", "processing", "submitted"]
 RecordStatus = Literal["present", "absent", "review"]
 
 VALID_ROLES: frozenset[str] = frozenset({"student", "lecturer"})

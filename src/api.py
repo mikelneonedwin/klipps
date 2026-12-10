@@ -12,13 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .db import LockedConnection, connect, init_db
-from .domain import (
-    DEFAULT_FRAME_STRIDE,
-    DEFAULT_MATCH_THRESHOLD,
-    MAX_PHOTO_BYTES,
-    MAX_VIDEO_BYTES,
-    Role,
-)
+from .domain import MAX_PHOTO_BYTES, MAX_VIDEO_BYTES, Role
 from .face_engine import InsightFaceEngine
 from .service import AttendanceError, AttendanceService, NotFoundError, PermissionDeniedError
 
@@ -176,8 +170,6 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         session_id: int,
         actor_user_id: int = Form(...),
         video: UploadFile = File(...),
-        frame_stride: int = Form(DEFAULT_FRAME_STRIDE),
-        match_threshold: float = Form(DEFAULT_MATCH_THRESHOLD),
         svc: AttendanceService = Depends(get_service),
     ):
         data = _read_upload(video, MAX_VIDEO_BYTES, "Video")
@@ -186,8 +178,6 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
             actor_user_id=actor_user_id,
             video_bytes=data,
             filename=video.filename or "session.mp4",
-            frame_stride=frame_stride,
-            match_threshold=match_threshold,
         )
 
     @app.post("/sessions/{session_id}/records/{record_id}/resolve")

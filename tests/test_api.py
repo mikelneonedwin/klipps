@@ -45,11 +45,12 @@ def test_api_end_to_end_flow(tmp_path):
     assert session["course_name"] == "Computing"
     assert session["course_title"] == "Data Structures"
 
-    video = make_video([10, 30], tmp_path)
+    # With the default stride of 10, frame 0 is alice and frame 10 is unknown.
+    video = make_video([10] + [0] * 9 + [30], tmp_path)
     r = client.post(
         f"/sessions/{session['id']}/video",
         files={"video": ("class.mp4", video, "video/mp4")},
-        data={"frame_stride": "1", "actor_user_id": str(alice["id"])},
+        data={"actor_user_id": str(alice["id"])},
     )
     assert r.status_code == 200
     body = r.json()
