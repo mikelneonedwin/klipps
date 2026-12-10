@@ -27,6 +27,8 @@ For local research, the InsightFace repo was shallow-cloned to:
 
 `/home/winner/workspace/pkgs/insightface`
 
+The clone step is reproducible with `bash scripts/fetch_insightface.sh` (override the target path with the first argument). The app itself uses the `insightface` package declared in `pyproject.toml`.
+
 The implementation is based on InsightFace's `FaceAnalysis` app and embedding flow (`FaceAnalysis.prepare/get`, embeddings compared by cosine similarity).
 
 ## Run

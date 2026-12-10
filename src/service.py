@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -127,6 +128,8 @@ class AttendanceService:
         role = role.strip().lower()
         if not name or not email or not reg_number:
             raise AttendanceError("Name, email, and registration number are required.")
+        if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) is None:
+            raise AttendanceError("A valid email address is required.")
         if role not in VALID_ROLES:
             raise AttendanceError("Role must be 'student' or 'lecturer'.")
         try:
@@ -238,11 +241,12 @@ class AttendanceService:
         self._require_student(student_id)
         with self.conn.transaction():
             if is_course_rep:
+                # Assignment does not alter the class roster. The rep may be
+                # enrolled separately if they should also be marked present.
                 self.conn.execute(
                     "INSERT OR IGNORE INTO course_representatives (course_id, student_id, assigned_by) VALUES (?, ?, ?)",
                     (course_id, student_id, lecturer_id),
                 )
-                self.conn.execute("INSERT OR IGNORE INTO enrollments (course_id, student_id) VALUES (?, ?)", (course_id, student_id))
             else:
                 self.conn.execute("DELETE FROM course_representatives WHERE course_id = ? AND student_id = ?", (course_id, student_id))
         return self.get_user(student_id)
