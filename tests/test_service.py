@@ -3,9 +3,9 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from attendance_face.db import connect, init_db
-from attendance_face.face_engine import DetectedFace, normalize_embedding
-from attendance_face.service import AttendanceError, AttendanceService
+from klipp.db import connect, init_db
+from klipp.face_engine import DetectedFace, normalize_embedding
+from klipp.service import AttendanceError, AttendanceService
 
 
 class FakeFaceEngine:

@@ -1,4 +1,4 @@
-# InsightFace Attendance
+# Klipp
 
 Prototype attendance system that uses InsightFace embeddings to identify students in class videos.
 
@@ -14,10 +14,10 @@ Prototype attendance system that uses InsightFace embeddings to identify student
 
 ## Project layout
 
-- `attendance_face/db.py` SQLite schema/connection.
-- `attendance_face/face_engine.py` InsightFace engine wrapper (real model) plus embedding helpers.
-- `attendance_face/service.py` business logic.
-- `attendance_face/api.py` FastAPI routes.
+- `klipp/db.py` SQLite schema/connection.
+- `klipp/face_engine.py` InsightFace engine wrapper (real model) plus embedding helpers.
+- `klipp/service.py` business logic.
+- `klipp/api.py` FastAPI routes.
 - `tests/` unit/API tests using a fake face engine (no model download).
 
 ## InsightFace reference
@@ -34,7 +34,7 @@ The implementation is based on InsightFace's `FaceAnalysis` app/embedding flow (
 python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
-uvicorn attendance_face.api:app --reload
+uvicorn klipp.api:app --reload
 ```
 
 ## Tests

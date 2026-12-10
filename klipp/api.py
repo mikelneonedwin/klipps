@@ -59,7 +59,7 @@ class ApproveSessionRequest(BaseModel):
 
 
 def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | None = None) -> FastAPI:
-    app = FastAPI(title="Attendance Face", version="0.1.0")
+    app = FastAPI(title="Klipp", version="0.1.0")
     data_dir = Path(db_path).resolve().parent
     conn = connect(db_path)
     init_db(conn)
