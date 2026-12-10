@@ -1,63 +1,10 @@
 from __future__ import annotations
 
-import cv2
-import numpy as np
 from fastapi.testclient import TestClient
 
 from src.api import create_app
-from src.face_engine import DetectedFace, normalize_embedding
 
-
-class FakeFaceEngine:
-    def __init__(self):
-        self.embeddings_by_name = {
-            "alice": normalize_embedding(np.array([1.0, 0.0, 0.0])),
-            "bobby": normalize_embedding(np.array([0.0, 1.0, 0.0])),
-        }
-
-    def extract_embedding(self, image_bgr: np.ndarray) -> np.ndarray:
-        vec = image_bgr[0, 0, :].astype(np.float32) / 255.0
-        if vec[2] > 0.5:
-            return self.embeddings_by_name["alice"]
-        if vec[1] > 0.5:
-            return self.embeddings_by_name["bobby"]
-        return normalize_embedding(np.array([1.0, 0.0, 0.0]))
-
-    def detect_faces(self, image_bgr: np.ndarray) -> list[DetectedFace]:
-        marker = float(image_bgr.mean())
-        if marker < 15:
-            emb = self.embeddings_by_name["alice"]
-        elif marker < 40:
-            emb = normalize_embedding(np.array([0.0, 0.0, 1.0]))
-        else:
-            vec = image_bgr[0, 0, :].astype(np.float32) / 255.0
-            if float(np.linalg.norm(vec)) == 0.0:
-                return []
-            if vec[2] > 0.5:
-                emb = self.embeddings_by_name["alice"]
-            elif vec[1] > 0.5:
-                emb = self.embeddings_by_name["bobby"]
-            else:
-                emb = normalize_embedding(vec)
-        return [DetectedFace(embedding=emb, score=0.99, bbox=(1, 2, 3, 4))]
-
-
-def make_face_image(color_bgr: tuple[int, int, int]) -> bytes:
-    img = np.zeros((64, 64, 3), dtype=np.uint8)
-    img[:, :] = color_bgr
-    ok, buf = cv2.imencode(".jpg", img)
-    assert ok
-    return buf.tobytes()
-
-
-def make_video(frames: list[int], tmp_path) -> bytes:
-    path = tmp_path / "clip.mp4"
-    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (64, 64))
-    assert writer.isOpened()
-    for marker in frames:
-        writer.write(np.full((64, 64, 3), marker, dtype=np.uint8))
-    writer.release()
-    return path.read_bytes()
+from .helpers import FakeFaceEngine, make_face_image, make_video
 
 
 def test_api_end_to_end_flow(tmp_path):
@@ -89,8 +36,14 @@ def test_api_end_to_end_flow(tmp_path):
 
     session = client.post(
         "/sessions",
-        json={"course_id": course["id"], "created_by": alice["id"], "metadata": {"venue": "Lab", "topic": "Week 1"}},
+        json={
+            "course_id": course["id"],
+            "created_by": alice["id"],
+            "metadata": {"venue": "Lab", "topic": "Week 1", "course_name": "Computing", "course_title": "Data Structures"},
+        },
     ).json()
+    assert session["course_name"] == "Computing"
+    assert session["course_title"] == "Data Structures"
 
     video = make_video([10, 30], tmp_path)
     r = client.post(
@@ -110,7 +63,6 @@ def test_api_end_to_end_flow(tmp_path):
     unknown_review = unknown_reviews[0]
     r = client.post(f"/sessions/{session['id']}/records/{unknown_review['id']}/resolve", json={"actor_user_id": alice["id"], "mark_present": False})
     assert r.status_code == 200
-    # dismissed unknown detection is removed so it does not inflate attendance counts
     resolved_body = r.json()
     dismissed = [rec for rec in resolved_body["records"] if rec["id"] == unknown_review["id"]]
     assert dismissed == []
@@ -128,3 +80,19 @@ def test_api_end_to_end_flow(tmp_path):
     sessions = r.json()
     assert len(sessions) == 1
     assert sessions[0]["id"] == session["id"]
+
+
+def test_api_session_read_is_scoped(tmp_path):
+    app = create_app(db_path=tmp_path / "attendance.db", face_engine=FakeFaceEngine())
+    client = TestClient(app)
+
+    lecturer = client.post("/users", json={"name": "Lecturer", "email": "lec@example.com", "reg_number": "LEC1", "role": "lecturer"}).json()
+    alice = client.post("/users", json={"name": "Alice", "email": "alice@example.com", "reg_number": "STU1", "role": "student"}).json()
+    outsider = client.post("/users", json={"name": "Outsider", "email": "out@example.com", "reg_number": "STU9", "role": "student"}).json()
+    course = client.post("/courses", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
+    client.post(f"/lecturers/{lecturer['id']}/course-reps/{alice['id']}", json={"course_id": course["id"]})
+    session = client.post("/sessions", json={"course_id": course["id"], "created_by": alice["id"], "metadata": {}}).json()
+
+    assert client.get(f"/sessions/{session['id']}", params={"actor_user_id": alice["id"]}).status_code == 200
+    assert client.get(f"/sessions/{session['id']}", params={"actor_user_id": lecturer["id"]}).status_code == 200
+    assert client.get(f"/sessions/{session['id']}", params={"actor_user_id": outsider["id"]}).status_code == 403

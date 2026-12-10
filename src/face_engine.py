@@ -15,9 +15,6 @@ class DetectedFace:
 
 
 class FaceEngine(Protocol):
-    def extract_embedding(self, image_bgr: np.ndarray) -> np.ndarray:
-        """Return a normalized embedding for the single clearest face in the image."""
-
     def detect_faces(self, image_bgr: np.ndarray) -> list[DetectedFace]:
         """Return detected faces with normalized embeddings."""
 

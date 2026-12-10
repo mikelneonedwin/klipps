@@ -1,0 +1,31 @@
+"""Shared vocabulary for the attendance domain.
+
+Centralising roles, statuses, and tuning constants here keeps the service and
+API layers from repeating raw string literals and unexplained numbers.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+Role = Literal["student", "lecturer"]
+SessionStatus = Literal["draft", "submitted"]
+RecordStatus = Literal["present", "absent", "review"]
+
+VALID_ROLES: frozenset[str] = frozenset({"student", "lecturer"})
+FINAL_SESSION_STATUSES: frozenset[str] = frozenset({"submitted"})
+
+# Face matching policy.
+DEFAULT_MATCH_THRESHOLD = 0.45
+AMBIGUITY_MARGIN = 0.05
+DEFAULT_FRAME_STRIDE = 10
+
+# Unknown-detection review queue policy.
+MAX_UNKNOWN_REVIEWS = 100
+BBOX_BUCKET_SIZE = 20
+CONFIDENCE_BUCKET_SIZE = 10
+
+# Upload limits.
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_VIDEO_BYTES = 200 * 1024 * 1024
+FACE_PHOTO_SUFFIXES: frozenset[str] = frozenset({".jpg", ".jpeg", ".png"})

@@ -1,9 +1,23 @@
+"""SQLite schema and a connection wrapper with transaction-scoped locking."""
+
+from __future__ import annotations
+
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 
 class LockedConnection:
+    """Serialises access to a single shared SQLite connection.
+
+    FastAPI runs synchronous routes in a threadpool, so one connection is shared
+    across threads. Locking individual statements is not enough: a service
+    operation performs several statements and one commit, so the lock is held for
+    the whole operation through :meth:`transaction`.
+    """
+
     def __init__(self, conn: sqlite3.Connection):
         self._conn = conn
         self._lock = threading.RLock()
@@ -12,41 +26,34 @@ class LockedConnection:
         with self._lock:
             return self._conn.execute(*args, **kwargs)
 
-    def executemany(self, *args, **kwargs):
-        with self._lock:
-            return self._conn.executemany(*args, **kwargs)
-
     def executescript(self, *args, **kwargs):
         with self._lock:
             return self._conn.executescript(*args, **kwargs)
 
-    def commit(self):
+    def commit(self) -> None:
         with self._lock:
-            return self._conn.commit()
+            self._conn.commit()
 
-    def rollback(self):
+    def rollback(self) -> None:
         with self._lock:
-            return self._conn.rollback()
+            self._conn.rollback()
 
-    def close(self):
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Hold the lock for a whole read-modify-write operation.
+
+        The lock is re-entrant, so calls to :meth:`execute` inside the block are
+        safe. The transaction is committed on success and rolled back on error.
+        """
         with self._lock:
-            return self._conn.close()
+            try:
+                yield
+            except Exception:
+                self._conn.rollback()
+                raise
+            else:
+                self._conn.commit()
 
-    def __enter__(self):
-        self._lock.acquire()
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self._lock.release()
-        return False
-
-    @property
-    def row_factory(self):
-        return self._conn.row_factory
-
-    @row_factory.setter
-    def row_factory(self, value):
-        self._conn.row_factory = value
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -92,8 +99,10 @@ CREATE TABLE IF NOT EXISTS attendance_sessions (
     course_id INTEGER NOT NULL REFERENCES courses(id),
     created_by INTEGER NOT NULL REFERENCES users(id),
     session_date TEXT NOT NULL DEFAULT (date('now')),
+    course_name TEXT,
+    course_title TEXT,
     video_path TEXT,
-    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'submitted', 'approved')),
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'submitted')),
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -127,6 +136,15 @@ def connect(db_path: str | Path) -> LockedConnection:
     return LockedConnection(conn)
 
 
-def init_db(conn: sqlite3.Connection) -> None:
+def _migrate_sessions(conn: LockedConnection) -> None:
+    """Add columns introduced after the first prototype schema."""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(attendance_sessions)").fetchall()}
+    for name in ("course_name", "course_title"):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE attendance_sessions ADD COLUMN {name} TEXT")
+
+
+def init_db(conn: LockedConnection) -> None:
     conn.executescript(SCHEMA)
+    _migrate_sessions(conn)
     conn.commit()

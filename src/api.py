@@ -1,23 +1,43 @@
+"""HTTP layer for the klipps attendance prototype."""
+
 from __future__ import annotations
 
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from .db import connect, init_db
+from .db import LockedConnection, connect, init_db
+from .domain import (
+    DEFAULT_FRAME_STRIDE,
+    DEFAULT_MATCH_THRESHOLD,
+    MAX_PHOTO_BYTES,
+    MAX_VIDEO_BYTES,
+    Role,
+    SessionStatus,
+)
 from .face_engine import InsightFaceEngine
 from .service import AttendanceError, AttendanceService, NotFoundError, PermissionDeniedError
+
+
+def _read_upload(upload: UploadFile, max_bytes: int, label: str) -> bytes:
+    data = upload.file.read(max_bytes + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail=f"{label} file is empty.")
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=400, detail=f"{label} file is too large.")
+    return data
 
 
 class CreateUserRequest(BaseModel):
     name: str = Field(min_length=1)
     email: str = Field(min_length=3)
     reg_number: str = Field(min_length=1)
-    role: str
+    role: Role
 
 
 class CreateCourseRequest(BaseModel):
@@ -62,14 +82,9 @@ class SubmitSessionRequest(BaseModel):
     actor_user_id: int
 
 
-class ApproveSessionRequest(BaseModel):
-    lecturer_id: int
-
-
 def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | None = None) -> FastAPI:
-    app = FastAPI(title="Klipps", version="0.1.0")
     data_dir = Path(db_path).resolve().parent
-    state: dict[str, Any] = {}
+    state: dict[str, AttendanceService] = {}
     lock = threading.Lock()
 
     def get_service() -> AttendanceService:
@@ -79,17 +94,19 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         with lock:
             svc = state.get("service")
             if svc is None:
-                conn = connect(db_path)
+                conn: LockedConnection = connect(db_path)
                 init_db(conn)
                 engine = face_engine or InsightFaceEngine()
                 svc = AttendanceService(conn=conn, face_engine=engine, data_dir=data_dir)
                 state["service"] = svc
-                state["conn"] = conn
             return svc
 
-    @app.on_event("startup")
-    def _startup() -> None:
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
         get_service()
+        yield
+
+    app = FastAPI(title="Klipps", version="0.1.0", lifespan=lifespan)
 
     @app.exception_handler(AttendanceError)
     def handle_attendance_error(_, exc: AttendanceError):
@@ -101,7 +118,7 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         return svc.create_user(name=payload.name, email=payload.email, reg_number=payload.reg_number, role=payload.role)
 
     @app.get("/users")
-    def list_users(role: str | None = None, svc: AttendanceService = Depends(get_service)):
+    def list_users(role: Role | None = None, svc: AttendanceService = Depends(get_service)):
         return svc.list_users(role=role)
 
     @app.get("/users/{user_id}")
@@ -110,12 +127,7 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
 
     @app.post("/users/{user_id}/face")
     def register_face(user_id: int, actor_user_id: int = Form(...), photo: UploadFile = File(...), svc: AttendanceService = Depends(get_service)):
-        max_bytes = 10 * 1024 * 1024
-        data = photo.file.read(max_bytes + 1)
-        if not data:
-            raise HTTPException(status_code=400, detail="Photo file is empty.")
-        if len(data) > max_bytes:
-            raise HTTPException(status_code=400, detail="Photo file is too large.")
+        data = _read_upload(photo, MAX_PHOTO_BYTES, "Photo")
         return svc.register_face(user_id=user_id, actor_user_id=actor_user_id, image_bytes=data, filename=photo.filename or "face.jpg")
 
     @app.post("/lecturers/{lecturer_id}/course-reps/{student_id}")
@@ -151,24 +163,21 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         )
 
     @app.get("/sessions/{session_id}")
-    def get_session(session_id: int, svc: AttendanceService = Depends(get_service)):
-        return svc.get_session(session_id)
+    def get_session(session_id: int, actor_user_id: int, svc: AttendanceService = Depends(get_service)):
+        session = svc.get_session(session_id)
+        svc.assert_can_view_session(session_id=session_id, actor_user_id=actor_user_id, session=session)
+        return session
 
     @app.post("/sessions/{session_id}/video")
     def upload_video(
         session_id: int,
         actor_user_id: int = Form(...),
         video: UploadFile = File(...),
-        frame_stride: int = Form(10),
-        match_threshold: float = Form(0.45),
+        frame_stride: int = Form(DEFAULT_FRAME_STRIDE),
+        match_threshold: float = Form(DEFAULT_MATCH_THRESHOLD),
         svc: AttendanceService = Depends(get_service),
     ):
-        max_bytes = 200 * 1024 * 1024
-        data = video.file.read(max_bytes + 1)
-        if not data:
-            raise HTTPException(status_code=400, detail="Video file is empty.")
-        if len(data) > max_bytes:
-            raise HTTPException(status_code=400, detail="Video file is too large.")
+        data = _read_upload(video, MAX_VIDEO_BYTES, "Video")
         return svc.process_session_video(
             session_id=session_id,
             actor_user_id=actor_user_id,
@@ -192,16 +201,17 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
     def submit_session(session_id: int, payload: SubmitSessionRequest, svc: AttendanceService = Depends(get_service)):
         return svc.submit_session(session_id=session_id, actor_user_id=payload.actor_user_id)
 
-    @app.post("/sessions/{session_id}/approve")
-    def approve_session(session_id: int, payload: ApproveSessionRequest, svc: AttendanceService = Depends(get_service)):
-        return svc.approve_session(session_id=session_id, lecturer_id=payload.lecturer_id)
-
     @app.get("/sessions/{session_id}/summary")
-    def get_summary(session_id: int, svc: AttendanceService = Depends(get_service)):
+    def get_summary(session_id: int, actor_user_id: int, svc: AttendanceService = Depends(get_service)):
+        svc.assert_can_view_session(session_id=session_id, actor_user_id=actor_user_id)
         return svc.session_summary(session_id)
 
     @app.get("/lecturers/{lecturer_id}/sessions")
-    def list_lecturer_sessions(lecturer_id: int, status: str | None = "submitted", svc: AttendanceService = Depends(get_service)):
+    def list_lecturer_sessions(
+        lecturer_id: int,
+        status: Literal["draft", "submitted"] = "submitted",
+        svc: AttendanceService = Depends(get_service),
+    ):
         return svc.list_sessions_for_lecturer(lecturer_id=lecturer_id, status=status)
 
     return app

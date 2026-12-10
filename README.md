@@ -6,19 +6,20 @@ Prototype attendance system that uses InsightFace embeddings to identify student
 
 - Registers lecturers and students with name, email, and registration number.
 - Stores a face photo as bytes in SQLite (and also saves a local file path) plus a face embedding for each student.
-- Lets a lecturer create courses, enroll students, and assign a course representative for a specific course.
-- Lets an assigned course representative create an attendance session for an assigned course and set the course name, title, and other session metadata. The session date is applied automatically by SQLite.
+- Lets a lecturer create courses, enroll students, and assign a representative for a specific course.
+- Lets an assigned course representative create an attendance session, set the course name and title for that session along with other metadata, and rely on SQLite for the automatic session date. The canonical course record remains lecturer-owned.
 - Processes the video with InsightFace (`FaceAnalysis`) to detect faces and compare embeddings against enrolled student faces for that course.
-- Marks confident matches as present and flags unknown/low-confidence detections or enrolled students who were not confidently identified for review.
-- Lets the course representative resolve flagged items and submit the session. Lecturers can list submitted sessions for their courses.
+- Marks confident matches as present and flags unknown, low-confidence, or unseen enrolled students for review. The review queue deduplicates obvious repeated detections and is capped at a predictable size.
+- Lets the course representative resolve flagged items and submit the attendance. Lecturers can list submitted sessions for their courses. Reading a session is scoped to its lecturer or assigned representative.
 
 ## Project layout
 
-- `src/db.py` SQLite schema/connection.
+- `src/domain.py` shared roles, statuses, and tuning constants.
+- `src/db.py` SQLite schema and a connection wrapper that locks whole transactions.
 - `src/face_engine.py` InsightFace engine wrapper (real model) plus embedding helpers.
-- `src/service.py` business logic.
+- `src/service.py` business logic and permission rules.
 - `src/api.py` FastAPI routes.
-- `tests/` unit/API tests using a fake face engine (no model download).
+- `tests/` unit and API tests using a deterministic fake face engine, plus a mocked test of the real engine wrapper.
 
 ## InsightFace reference
 
@@ -26,7 +27,7 @@ For local research, the InsightFace repo was shallow-cloned to:
 
 `/home/winner/workspace/pkgs/insightface`
 
-The implementation is based on InsightFace's `FaceAnalysis` app/embedding flow (`FaceAnalysis.prepare/get`, embeddings compared by cosine similarity).
+The implementation is based on InsightFace's `FaceAnalysis` app and embedding flow (`FaceAnalysis.prepare/get`, embeddings compared by cosine similarity).
 
 ## Run
 
@@ -45,4 +46,4 @@ uvicorn src.api:app --reload
 
 ## Notes
 
-This is a prototype. It does not include production authentication; API callers pass actor IDs. Course-rep permissions are scoped to the assigned course, and video matching is scoped to enrolled students for that course. The real InsightFace model is loaded lazily by `InsightFaceEngine`; tests inject a fake engine.
+This is a prototype. It does not include production authentication, so API callers pass actor IDs. Role, course-ownership, and course-representative rules are enforced in the service layer, and session reads are scoped to the owning lecturer or assigned representative. The real InsightFace model is loaded lazily by `InsightFaceEngine`; the unit tests inject a fake engine and separately exercise the real wrapper with a mocked `FaceAnalysis`.
