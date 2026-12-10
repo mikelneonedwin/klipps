@@ -1,7 +1,7 @@
 [project]
-name = "attendance-face"
+name = "insightface-attendance"
 version = "0.1.0"
-description = "Attendance system prototype using InsightFace for face recognition"
+description = "Prototype attendance system using InsightFace embeddings, FastAPI, and SQLite"
 requires-python = ">=3.10"
 dependencies = [
   "fastapi>=0.115.0",

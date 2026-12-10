@@ -1,4 +1,4 @@
-# Attendance Face
+# InsightFace Attendance
 
 Prototype attendance system that uses InsightFace embeddings to identify students in class videos.
 
