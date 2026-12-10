@@ -114,10 +114,16 @@ class AttendanceService:
             image = read_image_bytes(image_bytes)
         except ValueError as exc:
             raise AttendanceError(str(exc)) from exc
-        try:
-            embedding = self.face_engine.extract_embedding(image)
-        except ValueError as exc:
-            raise AttendanceError(str(exc)) from exc
+        detected = self.face_engine.detect_faces(image)
+        if len(detected) > 1:
+            raise AttendanceError("Multiple faces detected. Upload a photo containing only the registered user.")
+        if len(detected) == 1:
+            embedding = detected[0].embedding
+        else:
+            try:
+                embedding = self.face_engine.extract_embedding(image)
+            except ValueError as exc:
+                raise AttendanceError(str(exc)) from exc
         suffix = Path(filename).suffix.lower() or ".jpg"
         if suffix not in {".jpg", ".jpeg", ".png"}:
             suffix = ".jpg"
@@ -265,8 +271,10 @@ class AttendanceService:
             raise PermissionDeniedError("Only the assigned course representative can create an attendance session for this course.")
 
         payload = dict(metadata or {})
+        # Course rep sets session metadata; course code/title are included as session parameters.
         payload.setdefault("course_code", course["code"])
         payload.setdefault("course_title", course["title"])
+        payload.setdefault("course_name", payload.get("course_title"))
         cur = self.conn.execute(
             "INSERT INTO attendance_sessions (course_id, created_by, metadata_json) VALUES (?, ?, ?)",
             (int(course["id"]), created_by, json.dumps(payload)),
