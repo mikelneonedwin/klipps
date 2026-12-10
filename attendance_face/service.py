@@ -351,7 +351,7 @@ class AttendanceService:
         match_threshold: float = 0.45,
     ) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
-        if session["status"] == "submitted":
+        if session["status"] in {"submitted", "approved"}:
             raise AttendanceError("Submitted sessions cannot be reprocessed.")
         existing = self.conn.execute("SELECT COUNT(*) AS c FROM attendance_records WHERE session_id = ?", (session_id,)).fetchone()
         if existing is not None and int(existing["c"]) > 0:
@@ -459,7 +459,7 @@ class AttendanceService:
 
     def resolve_review_record(self, *, session_id: int, record_id: int, actor_user_id: int, student_id: int | None, mark_present: bool) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
-        if session["status"] == "submitted":
+        if session["status"] in {"submitted", "approved"}:
             raise AttendanceError("Submitted sessions cannot be modified.")
         record = self.conn.execute(
             "SELECT * FROM attendance_records WHERE id = ? AND session_id = ?",
