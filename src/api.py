@@ -18,7 +18,6 @@ from .domain import (
     MAX_PHOTO_BYTES,
     MAX_VIDEO_BYTES,
     Role,
-    SessionStatus,
 )
 from .face_engine import InsightFaceEngine
 from .service import AttendanceError, AttendanceService, NotFoundError, PermissionDeniedError
@@ -54,6 +53,7 @@ class UpdateCourseRequest(BaseModel):
 
 
 class AssignCourseRepRequest(BaseModel):
+    actor_user_id: int
     course_id: int
     is_course_rep: bool = True
 
@@ -135,6 +135,7 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
     def assign_course_rep(lecturer_id: int, student_id: int, payload: AssignCourseRepRequest, svc: AttendanceService = Depends(get_service)):
         return svc.assign_course_rep(
             lecturer_id=lecturer_id,
+            actor_user_id=payload.actor_user_id,
             student_id=student_id,
             course_id=payload.course_id,
             is_course_rep=payload.is_course_rep,

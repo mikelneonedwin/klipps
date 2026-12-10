@@ -218,7 +218,17 @@ class AttendanceService:
             old_photo_path.unlink()
         return self.get_user(user_id)
 
-    def assign_course_rep(self, *, lecturer_id: int, student_id: int, course_id: int, is_course_rep: bool = True) -> dict[str, Any]:
+    def assign_course_rep(
+        self,
+        *,
+        lecturer_id: int,
+        student_id: int,
+        course_id: int,
+        is_course_rep: bool = True,
+        actor_user_id: int | None = None,
+    ) -> dict[str, Any]:
+        if actor_user_id is not None and int(actor_user_id) != int(lecturer_id):
+            raise PermissionDeniedError("Only the owning lecturer can assign a course representative.")
         self._require_lecturer_owns_course(
             lecturer_id=lecturer_id,
             course_id=course_id,
@@ -686,7 +696,8 @@ class AttendanceService:
 
             evidence = json.loads(record["evidence_json"] or "{}")
             if mark_present:
-                assert student_id is not None
+                if student_id is None:  # re-checked inside the lock for -O safety
+                    raise AttendanceError("student_id is required when marking a review record as present.")
                 evidence["resolved_note"] = "Resolved by course representative."
                 evidence["resolved_from_review_record"] = record_id
                 existing = self.conn.execute(

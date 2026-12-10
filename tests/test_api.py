@@ -30,7 +30,7 @@ def test_api_end_to_end_flow(tmp_path):
     r = client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "student_id": bobby["id"]})
     assert r.status_code == 200
 
-    r = client.post(f"/lecturers/{lecturer['id']}/course-reps/{alice['id']}", json={"course_id": course["id"]})
+    r = client.post(f"/lecturers/{lecturer['id']}/course-reps/{alice['id']}", json={"course_id": course["id"], "actor_user_id": lecturer["id"]})
     assert r.status_code == 200
     assert r.json()["is_course_rep"] is True
 
@@ -94,7 +94,7 @@ def test_api_session_read_is_scoped(tmp_path):
     alice = client.post("/users", json={"name": "Alice", "email": "alice@example.com", "reg_number": "STU1", "role": "student"}).json()
     outsider = client.post("/users", json={"name": "Outsider", "email": "out@example.com", "reg_number": "STU9", "role": "student"}).json()
     course = client.post("/courses", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
-    client.post(f"/lecturers/{lecturer['id']}/course-reps/{alice['id']}", json={"course_id": course["id"]})
+    client.post(f"/lecturers/{lecturer['id']}/course-reps/{alice['id']}", json={"course_id": course["id"], "actor_user_id": lecturer["id"]})
     session = client.post("/sessions", json={"course_id": course["id"], "created_by": alice["id"], "metadata": {}}).json()
 
     assert client.get(f"/sessions/{session['id']}", params={"actor_user_id": alice["id"]}).status_code == 200
