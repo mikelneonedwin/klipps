@@ -26,6 +26,12 @@ class CreateCourseRequest(BaseModel):
     title: str = Field(min_length=1)
 
 
+class UpdateCourseRequest(BaseModel):
+    actor_user_id: int
+    code: str | None = None
+    title: str | None = None
+
+
 class AssignCourseRepRequest(BaseModel):
     course_id: int
     is_course_rep: bool = True
@@ -108,6 +114,10 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
     @app.post("/courses")
     def create_course(payload: CreateCourseRequest, svc: AttendanceService = Depends(get_service)):
         return svc.create_course(lecturer_id=payload.lecturer_id, actor_user_id=payload.actor_user_id, code=payload.code, title=payload.title)
+
+    @app.patch("/courses/{course_id}")
+    def update_course(course_id: int, payload: UpdateCourseRequest, svc: AttendanceService = Depends(get_service)):
+        return svc.update_course(course_id=course_id, actor_user_id=payload.actor_user_id, code=payload.code, title=payload.title)
 
     @app.post("/courses/{course_id}/enrollments")
     def enroll_student(course_id: int, payload: EnrollmentRequest, svc: AttendanceService = Depends(get_service)):

@@ -197,6 +197,30 @@ class AttendanceService:
         row = self.conn.execute("SELECT * FROM courses WHERE id = ?", (int(cur.lastrowid),)).fetchone()
         return dict(row)
 
+    def update_course(self, *, course_id: int, actor_user_id: int, code: str | None = None, title: str | None = None) -> dict[str, Any]:
+        course = self.conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
+        if course is None:
+            raise NotFoundError("Course not found.")
+        actor = self.conn.execute("SELECT * FROM users WHERE id = ?", (actor_user_id,)).fetchone()
+        if actor is None:
+            raise NotFoundError("Actor user not found.")
+        is_lecturer_owner = actor["role"] == "lecturer" and int(course["lecturer_id"]) == int(actor_user_id)
+        is_rep = self.conn.execute(
+            "SELECT 1 FROM course_representatives WHERE course_id = ? AND student_id = ?",
+            (course_id, actor_user_id),
+        ).fetchone() is not None
+        if not (is_lecturer_owner or is_rep):
+            raise PermissionDeniedError("Only the course lecturer or assigned course representative can update course details.")
+
+        new_code = code.strip().upper() if code is not None else course["code"]
+        new_title = title.strip() if title is not None else course["title"]
+        if not new_code or not new_title:
+            raise AttendanceError("Course code and title are required.")
+        self.conn.execute("UPDATE courses SET code = ?, title = ? WHERE id = ?", (new_code, new_title, course_id))
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
+        return dict(row)
+
     def create_attendance_session(
         self,
         *,
