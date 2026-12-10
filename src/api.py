@@ -159,7 +159,7 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         session_id: int,
         actor_user_id: int = Form(...),
         video: UploadFile = File(...),
-        frame_stride: int = Form(30),
+        frame_stride: int = Form(10),
         match_threshold: float = Form(0.45),
         svc: AttendanceService = Depends(get_service),
     ):

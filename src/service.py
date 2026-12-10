@@ -397,7 +397,7 @@ class AttendanceService:
         actor_user_id: int,
         video_bytes: bytes,
         filename: str = "session.mp4",
-        frame_stride: int = 30,
+        frame_stride: int = 10,
         match_threshold: float = 0.45,
     ) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
