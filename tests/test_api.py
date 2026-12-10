@@ -30,7 +30,15 @@ class FakeFaceEngine:
         elif marker < 40:
             emb = normalize_embedding(np.array([0.0, 0.0, 1.0]))
         else:
-            return []
+            vec = image_bgr[0, 0, :].astype(np.float32) / 255.0
+            if float(np.linalg.norm(vec)) == 0.0:
+                return []
+            if vec[2] > 0.5:
+                emb = self.embeddings_by_name["alice"]
+            elif vec[1] > 0.5:
+                emb = self.embeddings_by_name["bobby"]
+            else:
+                emb = normalize_embedding(vec)
         return [DetectedFace(embedding=emb, score=0.99, bbox=(1, 2, 3, 4))]
 
 

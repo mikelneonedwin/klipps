@@ -33,6 +33,7 @@ class FakeFaceEngine:
 
     def detect_faces(self, image_bgr: np.ndarray) -> list[DetectedFace]:
         marker = float(image_bgr.mean())
+        # Registration images are solid colors; video frames use low marker values.
         if marker < 15:
             emb = self.embeddings_by_name["alice"]
             score = 0.99
@@ -43,7 +44,18 @@ class FakeFaceEngine:
             emb = normalize_embedding(np.array([0.0, 0.0, 1.0]))
             score = 0.95
         else:
-            return []
+            vec = image_bgr[0, 0, :].astype(np.float32) / 255.0
+            if float(np.linalg.norm(vec)) == 0.0:
+                return []
+            if vec[2] > 0.5:
+                emb = self.embeddings_by_name["alice"]
+                score = 0.99
+            elif vec[1] > 0.5:
+                emb = self.embeddings_by_name["bobby"]
+                score = 0.98
+            else:
+                emb = normalize_embedding(vec)
+                score = 0.95
         return [DetectedFace(embedding=emb, score=score, bbox=(1.0, 2.0, 3.0, 4.0))]
 
 

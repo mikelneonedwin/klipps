@@ -115,30 +115,28 @@ class AttendanceService:
         except ValueError as exc:
             raise AttendanceError(str(exc)) from exc
         detected = self.face_engine.detect_faces(image)
+        if len(detected) == 0:
+            raise AttendanceError("No face detected in the image.")
         if len(detected) > 1:
             raise AttendanceError("Multiple faces detected. Upload a photo containing only the registered user.")
-        if len(detected) == 1:
-            embedding = detected[0].embedding
-        else:
-            try:
-                embedding = self.face_engine.extract_embedding(image)
-            except ValueError as exc:
-                raise AttendanceError(str(exc)) from exc
+        embedding = detected[0].embedding
         suffix = Path(filename).suffix.lower() or ".jpg"
         if suffix not in {".jpg", ".jpeg", ".png"}:
             suffix = ".jpg"
         photo_path = self.faces_dir / f"user_{user_id}{suffix}"
+        tmp_path = photo_path.with_suffix(photo_path.suffix + ".tmp")
         try:
+            tmp_path.write_bytes(image_bytes)
             self.conn.execute(
                 "UPDATE users SET face_embedding = ?, face_photo = ?, face_photo_path = ? WHERE id = ?",
                 (_encode_embedding(embedding), sqlite3.Binary(image_bytes), str(photo_path), user_id),
             )
-            photo_path.write_bytes(image_bytes)
+            tmp_path.replace(photo_path)
             self.conn.commit()
         except Exception:
             self.conn.rollback()
-            if photo_path.exists():
-                photo_path.unlink()
+            if tmp_path.exists():
+                tmp_path.unlink()
             raise
         return self.get_user(user_id)
 
@@ -411,16 +409,16 @@ class AttendanceService:
         match_threshold = _validate_match_threshold(match_threshold)
 
         video_path = self.videos_dir / f"session_{session_id}_{Path(filename).name}"
-        video_path.write_bytes(video_bytes)
-
-        cap = cv2.VideoCapture(str(video_path))
         enrolled_students = self._load_enrolled_students(course_id=int(session["course_id"]))
         matchable_students = [s for s in enrolled_students if s["embedding"] is not None]
         present: dict[int, dict[str, Any]] = {}
         review_items: list[dict[str, Any]] = []
         frame_index = -1
         processed_frames = 0
+        cap = None
         try:
+            video_path.write_bytes(video_bytes)
+            cap = cv2.VideoCapture(str(video_path))
             try:
                 if not cap.isOpened():
                     raise AttendanceError("Could not open the uploaded video.")
