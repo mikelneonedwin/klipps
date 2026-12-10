@@ -128,12 +128,18 @@ class AttendanceService:
         if suffix not in {".jpg", ".jpeg", ".png"}:
             suffix = ".jpg"
         photo_path = self.faces_dir / f"user_{user_id}{suffix}"
-        photo_path.write_bytes(image_bytes)
-        self.conn.execute(
-            "UPDATE users SET face_embedding = ?, face_photo = ?, face_photo_path = ? WHERE id = ?",
-            (_encode_embedding(embedding), sqlite3.Binary(image_bytes), str(photo_path), user_id),
-        )
-        self.conn.commit()
+        try:
+            self.conn.execute(
+                "UPDATE users SET face_embedding = ?, face_photo = ?, face_photo_path = ? WHERE id = ?",
+                (_encode_embedding(embedding), sqlite3.Binary(image_bytes), str(photo_path), user_id),
+            )
+            photo_path.write_bytes(image_bytes)
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            if photo_path.exists():
+                photo_path.unlink()
+            raise
         return self.get_user(user_id)
 
     def assign_course_rep(self, *, lecturer_id: int, student_id: int, course_id: int, is_course_rep: bool = True) -> dict[str, Any]:
@@ -501,10 +507,11 @@ class AttendanceService:
                 (str(video_path), session_id),
             )
             self.conn.commit()
+            committed = True
             return self.get_session(session_id)
         except Exception:
             self.conn.rollback()
-            if video_path.exists():
+            if 'committed' not in locals() and video_path.exists():
                 video_path.unlink()
             raise
 
