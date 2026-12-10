@@ -171,10 +171,16 @@ class AttendanceService:
         self.conn.commit()
         return {"course_id": course_id, "student_id": student_id, "enrolled": True}
 
-    def create_course(self, *, lecturer_id: int, code: str, title: str) -> dict[str, Any]:
+    def create_course(self, *, lecturer_id: int, code: str, title: str, actor_user_id: int | None = None) -> dict[str, Any]:
         lecturer = self.conn.execute("SELECT * FROM users WHERE id = ?", (lecturer_id,)).fetchone()
         if lecturer is None or lecturer["role"] != "lecturer":
-            raise PermissionDeniedError("Only a lecturer can create a course.")
+            raise PermissionDeniedError("A valid lecturer is required for a course.")
+        if actor_user_id is not None:
+            actor = self.conn.execute("SELECT * FROM users WHERE id = ?", (actor_user_id,)).fetchone()
+            if actor is None:
+                raise NotFoundError("Actor user not found.")
+            if actor["role"] not in {"lecturer", "student"}:
+                raise PermissionDeniedError("Only registered users can create a course record.")
         code = code.strip().upper()
         title = title.strip()
         if not code or not title:
@@ -236,8 +242,6 @@ class AttendanceService:
             raise PermissionDeniedError("Only the assigned course representative can create an attendance session for this course.")
 
         payload = dict(metadata or {})
-        # Course name/title are owned by the course record (lecturer-created). The rep can still
-        # provide session-level labels in metadata.
         payload.setdefault("course_code", course["code"])
         payload.setdefault("course_title", course["title"])
         cur = self.conn.execute(

@@ -21,6 +21,7 @@ class CreateUserRequest(BaseModel):
 
 class CreateCourseRequest(BaseModel):
     lecturer_id: int
+    actor_user_id: int | None = None
     code: str = Field(min_length=1)
     title: str = Field(min_length=1)
 
@@ -106,7 +107,7 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
 
     @app.post("/courses")
     def create_course(payload: CreateCourseRequest, svc: AttendanceService = Depends(get_service)):
-        return svc.create_course(lecturer_id=payload.lecturer_id, code=payload.code, title=payload.title)
+        return svc.create_course(lecturer_id=payload.lecturer_id, actor_user_id=payload.actor_user_id, code=payload.code, title=payload.title)
 
     @app.post("/courses/{course_id}/enrollments")
     def enroll_student(course_id: int, payload: EnrollmentRequest, svc: AttendanceService = Depends(get_service)):
