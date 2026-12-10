@@ -55,6 +55,18 @@ def test_replaced_face_photo_removes_old_file(tmp_path):
     assert (svc.faces_dir / "user_1.png").exists()
 
 
+def test_lecturer_face_assist_requires_enrollment(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer = svc.create_user(name="Lecturer", email="lecturer@example.com", reg_number="LEC001", role="lecturer")
+    student = svc.create_user(name="Alice", email="alice@example.com", reg_number="STU001", role="student")
+    with pytest.raises(AttendanceError, match="enrolled in their course"):
+        svc.register_face(user_id=student["id"], actor_user_id=lecturer["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.jpg")
+    course = svc.create_course(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], code="CSC101", title="Intro to CS")
+    svc.enroll_student(lecturer_id=lecturer["id"], course_id=course["id"], student_id=student["id"])
+    assisted = svc.register_face(user_id=student["id"], actor_user_id=lecturer["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.jpg")
+    assert assisted["has_face"] is True
+
+
 def test_only_lecturer_can_assign_course_rep(tmp_path):
     svc = make_service(tmp_path)
     lecturer = svc.create_user(name="Lecturer", email="lecturer@example.com", reg_number="LEC001", role="lecturer")

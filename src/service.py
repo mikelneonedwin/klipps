@@ -170,8 +170,19 @@ class AttendanceService:
     def register_face(self, *, user_id: int, actor_user_id: int, image_bytes: bytes, filename: str = "face.jpg") -> dict[str, Any]:
         user = self._require_user(user_id)
         actor = self._require_user(actor_user_id, message="Actor user not found.")
-        if int(actor_user_id) != int(user_id) and actor["role"] != "lecturer":
-            raise PermissionDeniedError("Users can only upload their own face photo unless a lecturer assists.")
+        if int(actor_user_id) != int(user_id):
+            if actor["role"] != "lecturer":
+                raise PermissionDeniedError("Users can only upload their own face photo unless a lecturer assists.")
+            supervised = self.conn.execute(
+                """
+                SELECT 1 FROM enrollments e
+                JOIN courses c ON c.id = e.course_id
+                WHERE e.student_id = ? AND c.lecturer_id = ?
+                """,
+                (user_id, actor_user_id),
+            ).fetchone()
+            if supervised is None:
+                raise PermissionDeniedError("A lecturer can only assist face upload for a student enrolled in their course.")
         try:
             image = read_image_bytes(image_bytes)
         except ValueError as exc:
@@ -588,6 +599,13 @@ class AttendanceService:
         committed = False
         try:
             with self.conn.transaction():
+                # Claim this session before inference so concurrent uploads cannot both pass.
+                claimed = self.conn.execute(
+                    "UPDATE attendance_sessions SET video_path = ? WHERE id = ? AND status = 'draft' AND video_path IS NULL",
+                    (str(video_path), session_id),
+                )
+                if claimed.rowcount != 1:
+                    raise AttendanceError("This session already has an uploaded video or cannot be reprocessed.")
                 existing = self.conn.execute(
                     "SELECT COUNT(*) AS c FROM attendance_records WHERE session_id = ?", (session_id,)
                 ).fetchone()
