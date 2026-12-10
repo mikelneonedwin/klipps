@@ -485,7 +485,11 @@ class AttendanceService:
 
             # Dedupe obvious duplicate unknown detections by rounded bbox+score bucket to avoid noisy review lists.
             seen_review: set[tuple[int, int, int, int, int]] = set()
+            unknown_inserted = 0
+            max_unknown_reviews = 100
             for item in review_items:
+                if unknown_inserted >= max_unknown_reviews:
+                    break
                 bbox = item["evidence"].get("bbox", [0, 0, 0, 0])
                 key = (
                     int(round(float(bbox[0]) / 20)),
@@ -500,6 +504,12 @@ class AttendanceService:
                 self.conn.execute(
                     "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, NULL, 'review', ?, ?)",
                     (session_id, float(item["confidence"]), json.dumps(item["evidence"])),
+                )
+                unknown_inserted += 1
+            if len(review_items) > unknown_inserted:
+                self.conn.execute(
+                    "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, NULL, 'review', NULL, ?)",
+                    (session_id, json.dumps({"note": f"Additional unknown detections were omitted after {max_unknown_reviews} review items to keep the review queue manageable."})),
                 )
 
             self.conn.execute(
