@@ -242,9 +242,13 @@ class AttendanceService:
             message="Lecturers can only enroll students in their own courses.",
         )
         self._require_student(student_id)
-        with self.conn.transaction():
-            self.conn.execute("INSERT OR IGNORE INTO enrollments (course_id, student_id) VALUES (?, ?)", (course_id, student_id))
-        return {"course_id": course_id, "student_id": student_id, "enrolled": True}
+        existing = self.conn.execute(
+            "SELECT 1 FROM enrollments WHERE course_id = ? AND student_id = ?", (course_id, student_id)
+        ).fetchone()
+        if existing is None:
+            with self.conn.transaction():
+                self.conn.execute("INSERT INTO enrollments (course_id, student_id) VALUES (?, ?)", (course_id, student_id))
+        return {"course_id": course_id, "student_id": student_id, "enrolled": existing is None}
 
     def create_course(self, *, lecturer_id: int, code: str, title: str, actor_user_id: int) -> dict[str, Any]:
         self._require_lecturer(lecturer_id)
@@ -595,24 +599,26 @@ class AttendanceService:
             raise AttendanceError("Submitted sessions cannot be reprocessed.")
         if frame_stride < 1:
             raise AttendanceError("frame_stride must be at least 1.")
+        if frame_stride > DEFAULT_FRAME_STRIDE:
+            raise AttendanceError(f"frame_stride cannot exceed {DEFAULT_FRAME_STRIDE}; the rep cannot weaken sampling policy.")
         match_threshold = _validate_match_threshold(match_threshold)
+        if match_threshold < DEFAULT_MATCH_THRESHOLD:
+            raise AttendanceError(f"match_threshold cannot be below {DEFAULT_MATCH_THRESHOLD}; the rep cannot weaken the confidence policy.")
 
         video_path = self.videos_dir / f"session_{session_id}_{Path(filename).name}"
         # Claim the session atomically before inference. Inference (OpenCV decode
         # plus InsightFace) is slow, so it must not run while the DB lock is held.
         with self.conn.transaction():
+            # A draft session is editable: reprocessing replaces its records so a
+            # student enrolled after the first upload can be included. Once the
+            # session is submitted it can no longer be reprocessed.
             claimed = self.conn.execute(
-                "UPDATE attendance_sessions SET video_path = ? WHERE id = ? AND status = 'draft' AND video_path IS NULL",
+                "UPDATE attendance_sessions SET video_path = ? WHERE id = ? AND status = 'draft'",
                 (str(video_path), session_id),
             )
             if claimed.rowcount != 1:
-                raise AttendanceError("This session already has an uploaded video or cannot be reprocessed.")
-            existing = self.conn.execute(
-                "SELECT COUNT(*) AS c FROM attendance_records WHERE session_id = ?", (session_id,)
-            ).fetchone()
-            if existing is not None and int(existing["c"]) > 0:
-                self.conn.execute("UPDATE attendance_sessions SET video_path = NULL WHERE id = ?", (session_id,))
-                raise AttendanceError("This session already has attendance records. Resolve or submit the existing session instead of reprocessing it.")
+                raise AttendanceError("Only draft sessions can be reprocessed.")
+            self.conn.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
             enrolled_students = self._load_enrolled_students(course_id=int(session["course_id"]))
 
         matchable_students = [s for s in enrolled_students if s["embedding"] is not None]
@@ -641,6 +647,11 @@ class AttendanceService:
             if video_path.exists():
                 video_path.unlink()
             raise
+        old_video_path = session["video_path"]
+        if old_video_path and old_video_path != str(video_path):
+            stale = Path(old_video_path)
+            if stale.exists():
+                stale.unlink()
         return self.get_session(session_id)
 
     def resolve_review_record(self, *, session_id: int, record_id: int, actor_user_id: int, student_id: int | None, mark_present: bool) -> dict[str, Any]:

@@ -228,6 +228,19 @@ def test_top_level_course_labels_are_used(tmp_path):
     assert session["course_title"] == "Algorithms"
 
 
+def test_draft_session_can_be_reprocessed_after_new_enrollment(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer, alice, bobby, course, session = seed_basic(svc)
+    # Bobby is un-enrolled before processing, then enrolled afterwards.
+    svc.conn.execute("DELETE FROM enrollments WHERE course_id = ? AND student_id = ?", (course["id"], bobby["id"]))
+    svc.conn.commit()
+    svc.process_session_video(session_id=session["id"], actor_user_id=alice["id"], video_bytes=make_video([10], tmp_path), frame_stride=1)
+    svc.enroll_student(lecturer_id=lecturer["id"], course_id=course["id"], student_id=bobby["id"])
+    # Reprocessing a draft replaces records and includes the new student.
+    result = svc.process_session_video(session_id=session["id"], actor_user_id=alice["id"], video_bytes=make_video([10], tmp_path), frame_stride=1)
+    assert any(r["student_id"] == bobby["id"] for r in result["records"])
+
+
 def test_submit_requires_every_enrolled_student_recorded(tmp_path):
     svc = make_service(tmp_path)
     lecturer, alice, bobby, course, session = seed_basic(svc)
