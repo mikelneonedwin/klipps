@@ -12,8 +12,11 @@ Role = Literal["student", "lecturer"]
 SessionStatus = Literal["draft", "processing", "submitted"]
 RecordStatus = Literal["present", "absent", "review"]
 
-VALID_ROLES: frozenset[str] = frozenset({"student", "lecturer"})
 FINAL_SESSION_STATUSES: frozenset[str] = frozenset({"submitted"})
+
+ROLE_STUDENT = "student"
+ROLE_LECTURER = "lecturer"
+VALID_ROLES: frozenset[str] = frozenset({ROLE_STUDENT, ROLE_LECTURER})
 
 SESSION_DRAFT = "draft"
 SESSION_PROCESSING = "processing"

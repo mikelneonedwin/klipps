@@ -17,6 +17,8 @@ from .face_engine import InsightFaceEngine
 from .service import AttendanceError, AttendanceService, NotFoundError, PermissionDeniedError
 
 
+import utils.transport
+import utils.session
 def _read_upload(upload: UploadFile, max_bytes: int, label: str) -> bytes:
     data = upload.file.read(max_bytes + 1)
     if not data:

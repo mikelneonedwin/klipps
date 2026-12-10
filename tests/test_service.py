@@ -93,16 +93,16 @@ def test_process_video_marks_present_absent_and_flags_unknown_for_review(tmp_pat
     svc = make_service(tmp_path)
     lecturer, alice, bobby, course, session = seed_basic(svc)
 
-    # 10 -> alice, 30 -> unknown/review, no bobby frame => bobby flagged for review.
+    # 10 -> alice, 30 -> unknown/review, no bobby frame => bobby marked absent.
     video = make_video([10, 30, 10], tmp_path)
     result = svc.process_session_video(session_id=session["id"], actor_user_id=alice["id"], video_bytes=video, frame_stride=1)
 
     records = {(r["student_id"], r["status"]): r for r in result["records"] if r["student_id"] is not None}
     assert (alice["id"], "present") in records
-    assert (bobby["id"], "review") in records
+    assert (bobby["id"], "absent") in records
     review = [r for r in result["records"] if r["status"] == "review"]
     assert any(r["student_id"] is None for r in review)
-    assert any(r["student_id"] == bobby["id"] for r in review)
+    assert not any(r["student_id"] == bobby["id"] for r in review)
 
 
 def test_resolve_no_face_student_review_can_be_marked_present(tmp_path):
@@ -159,14 +159,15 @@ def test_resolve_review_and_submit(tmp_path):
 
     unknown_review = [r for r in result["records"] if r["status"] == "review" and r["student_id"] is None][0]
     svc.resolve_review_record(session_id=session["id"], record_id=unknown_review["id"], actor_user_id=alice["id"], student_id=None, mark_present=False)
-    bobby_review = [r for r in svc.get_session(session["id"])["records"] if r["status"] == "review" and r["student_id"] == bobby["id"]][0]
-    svc.resolve_review_record(session_id=session["id"], record_id=bobby_review["id"], actor_user_id=alice["id"], student_id=bobby["id"], mark_present=False)
+    # Bobby was never detected, so he is absent; the rep can still flip him to present.
+    bobby_absent = [r for r in svc.get_session(session["id"])["records"] if r["status"] == "absent" and r["student_id"] == bobby["id"]][0]
+    svc.resolve_review_record(session_id=session["id"], record_id=bobby_absent["id"], actor_user_id=alice["id"], student_id=bobby["id"], mark_present=True)
     submitted = svc.submit_session(session_id=session["id"], actor_user_id=alice["id"])
     assert submitted["status"] == "submitted"
     summary = svc.session_summary(session_id=session["id"], actor_user_id=alice["id"])
     assert summary["counts"]["review"] == 0
-    assert summary["counts"]["present"] == 1
-    assert summary["counts"]["absent"] == 1
+    assert summary["counts"]["present"] == 2
+    assert summary["counts"]["absent"] == 0
 
     lecturer_view = svc.list_sessions_for_lecturer(lecturer_id=lecturer["id"], actor_user_id=lecturer["id"], status="submitted")
     assert len(lecturer_view) == 1

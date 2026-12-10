@@ -24,6 +24,8 @@ from .domain import (
     RECORD_ABSENT,
     RECORD_PRESENT,
     RECORD_REVIEW,
+    ROLE_LECTURER,
+    ROLE_STUDENT,
     SESSION_DRAFT,
     SESSION_PROCESSING,
     SESSION_SUBMITTED,
@@ -94,13 +96,13 @@ class AttendanceService:
 
     def _require_lecturer(self, user_id: int) -> sqlite3.Row:
         user = self._require_user(user_id, message="Lecturer not found.")
-        if user["role"] != "lecturer":
+        if user["role"] != ROLE_LECTURER:
             raise PermissionDeniedError("Only a lecturer can perform this action.")
         return user
 
     def _require_student(self, user_id: int) -> sqlite3.Row:
         user = self._require_user(user_id, message="Student not found.")
-        if user["role"] != "student":
+        if user["role"] != ROLE_STUDENT:
             raise NotFoundError("Student not found.")
         return user
 
@@ -139,7 +141,7 @@ class AttendanceService:
 
     def _require_course_rep(self, *, course_id: int, actor_user_id: int, message: str) -> sqlite3.Row:
         actor = self._require_user(actor_user_id, message="Actor user not found.")
-        if actor["role"] != "student":
+        if actor["role"] != ROLE_STUDENT:
             raise PermissionDeniedError(message)
         if not self._is_course_rep(course_id=course_id, student_id=actor_user_id):
             raise PermissionDeniedError(message)
@@ -214,7 +216,7 @@ class AttendanceService:
         user = self._require_user(user_id)
         actor = self._require_user(actor_user_id, message="Actor user not found.")
         if int(actor_user_id) != int(user_id):
-            if actor["role"] != "lecturer":
+            if actor["role"] != ROLE_LECTURER:
                 raise PermissionDeniedError("Users can only upload their own face photo unless a lecturer assists.")
             supervised = self.conn.execute(
                 """
@@ -367,7 +369,7 @@ class AttendanceService:
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         creator = self._require_user(created_by, message="Actor user not found.")
-        if creator["role"] != "student":
+        if creator["role"] != ROLE_STUDENT:
             raise PermissionDeniedError("Only a course representative can create an attendance session.")
 
         resolved_course_id = course_id
@@ -466,9 +468,9 @@ class AttendanceService:
         """Scope read access to the owning lecturer or an assigned course rep."""
         session = session if session is not None else self.get_session(session_id)
         actor = self._require_user(actor_user_id, message="Actor user not found.")
-        if actor["role"] == "lecturer" and int(session["lecturer_id"]) == int(actor_user_id):
+        if actor["role"] == ROLE_LECTURER and int(session["lecturer_id"]) == int(actor_user_id):
             return
-        if actor["role"] == "student" and self._is_course_rep(course_id=int(session["course_id"]), student_id=actor_user_id):
+        if actor["role"] == ROLE_STUDENT and self._is_course_rep(course_id=int(session["course_id"]), student_id=actor_user_id):
             return
         raise PermissionDeniedError("Only the course lecturer or assigned course representative can view this session.")
 
@@ -478,10 +480,10 @@ class AttendanceService:
             SELECT u.id, u.name, u.reg_number, u.face_embedding
             FROM enrollments e
             JOIN users u ON u.id = e.student_id
-            WHERE e.course_id = ? AND u.role = 'student'
+            WHERE e.course_id = ? AND u.role = ?
             ORDER BY u.id
             """,
-            (course_id,),
+            (course_id, ROLE_STUDENT),
         ).fetchall()
         return [
             {
@@ -605,25 +607,34 @@ class AttendanceService:
     ) -> None:
         for student in enrolled_students:
             if student["embedding"] is None:
-                note = "Enrolled student has no registered face photo/embedding; manual review required."
+                # No face to match against, so the system cannot say whether the
+                # student was present; flag for the rep to decide.
+                self._insert_attendance_record(
+                    session_id=session_id,
+                    student_id=int(student["id"]),
+                    status=RECORD_REVIEW,
+                    evidence={"note": "Enrolled student has no registered face photo/embedding; manual review required."},
+                )
+                continue
+            record = present.get(int(student["id"]))
+            if record is not None:
+                self._insert_attendance_record(
+                    session_id=session_id,
+                    student_id=int(student["id"]),
+                    status=RECORD_PRESENT,
+                    confidence=float(record["confidence"]),
+                    evidence=record["evidence"],
+                )
             else:
-                record = present.get(int(student["id"]))
-                if record is not None:
-                    self._insert_attendance_record(
-                        session_id=session_id,
-                        student_id=int(student["id"]),
-                        status=RECORD_PRESENT,
-                        confidence=float(record["confidence"]),
-                        evidence=record["evidence"],
-                    )
-                    continue
-                note = "Enrolled student was not confidently identified in the video; manual review required."
-            self._insert_attendance_record(
-                session_id=session_id,
-                student_id=int(student["id"]),
-                status=RECORD_REVIEW,
-                evidence={"note": note},
-            )
+                # An enrolled student with a face who was never confidently
+                # detected is absent, not uncertain; the rep can still flip the
+                # record to present through resolve_review_record.
+                self._insert_attendance_record(
+                    session_id=session_id,
+                    student_id=int(student["id"]),
+                    status=RECORD_ABSENT,
+                    evidence={"note": "Enrolled student was not confidently identified in the video."},
+                )
 
         # Collapse near-identical unknown detections so one stranger does not
         # flood the review queue, and cap the queue at a predictable size.
@@ -742,25 +753,33 @@ class AttendanceService:
                 stale.unlink()
         return self.get_session(session_id)
 
+    def _require_draft_session(self, *, session_id: int, message: str) -> None:
+        # Call inside a transaction: a 'processing' session is mid-inference and
+        # its records are about to be replaced, so mutating it now would be lost.
+        current = self.conn.execute(
+            "SELECT status FROM attendance_sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        if current is None or current["status"] != SESSION_DRAFT:
+            raise AttendanceError(message)
+
+    @staticmethod
+    def _stamp_resolution(evidence: dict[str, Any], record_id: int) -> dict[str, Any]:
+        evidence["resolved_note"] = "Resolved by course representative."
+        evidence["resolved_from_review_record"] = record_id
+        return evidence
+
     def resolve_review_record(self, *, session_id: int, record_id: int, actor_user_id: int, student_id: int | None, mark_present: bool) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
         with self.conn.transaction():
-            current = self.conn.execute(
-                "SELECT status FROM attendance_sessions WHERE id = ?", (session_id,)
-            ).fetchone()
-            # Only drafts are mutable. A 'processing' session is mid-inference
-            # and its records are about to be replaced, so resolving now would
-            # silently discard the resolution.
-            if current is None or current["status"] != SESSION_DRAFT:
-                raise AttendanceError("Only draft sessions can be modified.")
+            self._require_draft_session(session_id=session_id, message="Only draft sessions can be modified.")
             record = self.conn.execute(
                 "SELECT * FROM attendance_records WHERE id = ? AND session_id = ?",
                 (record_id, session_id),
             ).fetchone()
             if record is None:
                 raise NotFoundError("Attendance record not found.")
-            if record["status"] != RECORD_REVIEW:
-                raise AttendanceError("Only review records can be resolved.")
+            if record["status"] not in (RECORD_REVIEW, RECORD_ABSENT):
+                raise AttendanceError("Only review or absent records can be resolved.")
 
             if mark_present:
                 if student_id is None:
@@ -779,8 +798,7 @@ class AttendanceService:
 
             evidence = json.loads(record["evidence_json"] or "{}")
             if mark_present:
-                evidence["resolved_note"] = "Resolved by course representative."
-                evidence["resolved_from_review_record"] = record_id
+                self._stamp_resolution(evidence, record_id)
                 existing = self.conn.execute(
                     "SELECT * FROM attendance_records WHERE session_id = ? AND student_id = ? AND id != ?",
                     (session_id, student_id, record_id),
@@ -792,8 +810,7 @@ class AttendanceService:
                     )
                 else:
                     merged = json.loads(existing["evidence_json"] or "{}")
-                    merged["resolved_note"] = "Resolved by course representative."
-                    merged["resolved_from_review_record"] = record_id
+                    self._stamp_resolution(merged, record_id)
                     merged["review_evidence"] = evidence
                     confidences = [value for value in (existing["confidence"], record["confidence"]) if value is not None]
                     chosen = max(confidences) if confidences else None
@@ -818,18 +835,14 @@ class AttendanceService:
         with self.conn.transaction():
             # Re-read status inside the lock so a concurrent submit cannot be
             # missed between the permission check and this transaction.
-            current = self.conn.execute(
-                "SELECT status FROM attendance_sessions WHERE id = ?", (session_id,)
-            ).fetchone()
-            if current is None or current["status"] != SESSION_DRAFT:
-                raise AttendanceError("Only draft sessions can be submitted.")
+            self._require_draft_session(session_id=session_id, message="Only draft sessions can be submitted.")
             counts = self.conn.execute(
                 """
                 SELECT COUNT(*) AS total_count,
-                       SUM(CASE WHEN status = 'review' THEN 1 ELSE 0 END) AS review_count
+                       SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS review_count
                 FROM attendance_records WHERE session_id = ?
                 """,
-                (session_id,),
+                (RECORD_REVIEW, session_id),
             ).fetchone()
             total_count = int(counts["total_count"]) if counts is not None else 0
             review_count = int(counts["review_count"] or 0) if counts is not None else 0
