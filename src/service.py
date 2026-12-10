@@ -26,6 +26,7 @@ from .domain import (
     Role,
     SessionStatus,
 )
+from .db import LockedConnection
 from .face_engine import FaceEngine, cosine_similarity, normalize_embedding, read_image_bytes
 
 
@@ -64,7 +65,7 @@ def _validate_match_threshold(value: float) -> float:
 
 
 class AttendanceService:
-    def __init__(self, conn: sqlite3.Connection, face_engine: FaceEngine, data_dir: str | Path = "data"):
+    def __init__(self, conn: LockedConnection, face_engine: FaceEngine, data_dir: str | Path = "data") -> None:
         self.conn = conn
         self.face_engine = face_engine
         self.data_dir = Path(data_dir)

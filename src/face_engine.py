@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -44,23 +45,27 @@ class InsightFaceEngine:
         self.model_name = model_name
         self.det_size = det_size
         self._app = None
+        self._lock = threading.Lock()
 
     def _ensure_app(self):
         if self._app is not None:
             return self._app
-        try:
-            from insightface.app import FaceAnalysis
-        except Exception as exc:  # pragma: no cover - real env dependency
-            raise RuntimeError("InsightFace is not installed. Install project dependencies to use the real engine.") from exc
+        with self._lock:
+            if self._app is not None:
+                return self._app
+            try:
+                from insightface.app import FaceAnalysis
+            except Exception as exc:  # pragma: no cover - real env dependency
+                raise RuntimeError("InsightFace is not installed. Install project dependencies to use the real engine.") from exc
 
-        app = FaceAnalysis(name=self.model_name)
-        # Try GPU first, then fall back to CPU for portable local runs.
-        try:
-            app.prepare(ctx_id=0, det_size=self.det_size)
-        except Exception:
-            app.prepare(ctx_id=-1, det_size=self.det_size)
-        self._app = app
-        return self._app
+            app = FaceAnalysis(name=self.model_name)
+            # Try GPU first, then fall back to CPU for portable local runs.
+            try:
+                app.prepare(ctx_id=0, det_size=self.det_size)
+            except Exception:
+                app.prepare(ctx_id=-1, det_size=self.det_size)
+            self._app = app
+            return self._app
 
     def detect_faces(self, image_bgr: np.ndarray) -> list[DetectedFace]:
         app = self._ensure_app()
