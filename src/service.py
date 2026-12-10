@@ -190,6 +190,12 @@ class AttendanceService:
         title = title.strip()
         if not code or not title:
             raise AttendanceError("Course code and title are required.")
+        existing = self.conn.execute(
+            "SELECT * FROM courses WHERE code = ? AND title = ? AND lecturer_id = ?",
+            (code, title, lecturer_id),
+        ).fetchone()
+        if existing is not None:
+            return dict(existing)
         try:
             cur = self.conn.execute(
                 "INSERT INTO courses (code, title, lecturer_id) VALUES (?, ?, ?)",
@@ -221,8 +227,12 @@ class AttendanceService:
         new_title = title.strip() if title is not None else course["title"]
         if not new_code or not new_title:
             raise AttendanceError("Course code and title are required.")
-        self.conn.execute("UPDATE courses SET code = ?, title = ? WHERE id = ?", (new_code, new_title, course_id))
-        self.conn.commit()
+        try:
+            self.conn.execute("UPDATE courses SET code = ?, title = ? WHERE id = ?", (new_code, new_title, course_id))
+            self.conn.commit()
+        except sqlite3.IntegrityError as exc:
+            self.conn.rollback()
+            raise AttendanceError("Course already exists for this lecturer.") from exc
         row = self.conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
         return dict(row)
 
@@ -407,6 +417,8 @@ class AttendanceService:
         present: dict[int, dict[str, Any]] = {}
         review_items: list[dict[str, Any]] = []
         frame_index = -1
+        processed_frames = 0
+        detected_face_count = 0
         try:
             while True:
                 ok, frame = cap.read()
@@ -415,7 +427,9 @@ class AttendanceService:
                 frame_index += 1
                 if frame_index % frame_stride != 0:
                     continue
+                processed_frames += 1
                 faces = self.face_engine.detect_faces(frame)
+                detected_face_count += len(faces)
                 for face in faces:
                     student_id, score, note = self._match_face(face.embedding, matchable_students, threshold=match_threshold)
                     evidence = {
@@ -444,7 +458,11 @@ class AttendanceService:
         finally:
             cap.release()
 
-        self.conn.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
+        if processed_frames == 0:
+            raise AttendanceError("The uploaded video contained no readable frames.")
+        if detected_face_count == 0:
+            raise AttendanceError("No faces were detected in the uploaded video. Upload a clearer class video for review.")
+
         for student in enrolled_students:
             if student["embedding"] is None:
                 self.conn.execute(
@@ -455,8 +473,8 @@ class AttendanceService:
             record = present.get(int(student["id"]))
             if record is None:
                 self.conn.execute(
-                    "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, ?, 'absent', NULL, ?)",
-                    (session_id, int(student["id"]), json.dumps({"note": "Enrolled student was not confidently identified in the video."})),
+                    "INSERT INTO attendance_records (session_id, student_id, status, confidence, evidence_json) VALUES (?, ?, 'review', NULL, ?)",
+                    (session_id, int(student["id"]), json.dumps({"note": "Enrolled student was not confidently identified in the video; manual review required."})),
                 )
             else:
                 self.conn.execute(
@@ -605,7 +623,7 @@ class AttendanceService:
         self.conn.commit()
         return self.get_session(session_id)
 
-    def list_sessions_for_lecturer(self, *, lecturer_id: int, status: str | None = "submitted") -> list[dict[str, Any]]:
+    def list_sessions_for_lecturer(self, *, lecturer_id: int, status: str | None = None) -> list[dict[str, Any]]:
         lecturer = self.conn.execute("SELECT * FROM users WHERE id = ?", (lecturer_id,)).fetchone()
         if lecturer is None or lecturer["role"] != "lecturer":
             raise PermissionDeniedError("Only a lecturer can view attendance sessions.")

@@ -95,15 +95,21 @@ def test_api_end_to_end_flow(tmp_path):
     assert any(rec["status"] == "present" and rec["student_id"] == alice["id"] for rec in body["records"])
     bobby_rows = [rec for rec in body["records"] if rec["student_id"] == bobby["id"]]
     assert len(bobby_rows) == 1
-    assert bobby_rows[0]["status"] == "absent"
-    review = [rec for rec in body["records"] if rec["status"] == "review"][0]
+    assert bobby_rows[0]["status"] == "review"
 
-    r = client.post(f"/sessions/{session['id']}/records/{review['id']}/resolve", json={"actor_user_id": alice["id"], "mark_present": False})
+    unknown_reviews = [rec for rec in body["records"] if rec["status"] == "review" and rec["student_id"] is None]
+    assert len(unknown_reviews) == 1
+    unknown_review = unknown_reviews[0]
+    r = client.post(f"/sessions/{session['id']}/records/{unknown_review['id']}/resolve", json={"actor_user_id": alice["id"], "mark_present": False})
     assert r.status_code == 200
     # dismissed unknown detection is removed so it does not inflate attendance counts
     resolved_body = r.json()
-    dismissed = [rec for rec in resolved_body["records"] if rec["id"] == review["id"]]
+    dismissed = [rec for rec in resolved_body["records"] if rec["id"] == unknown_review["id"]]
     assert dismissed == []
+
+    bobby_review = [rec for rec in resolved_body["records"] if rec["student_id"] == bobby["id"] and rec["status"] == "review"][0]
+    r = client.post(f"/sessions/{session['id']}/records/{bobby_review['id']}/resolve", json={"actor_user_id": alice["id"], "mark_present": False})
+    assert r.status_code == 200
 
     r = client.post(f"/sessions/{session['id']}/submit", json={"actor_user_id": alice["id"]})
     assert r.status_code == 200

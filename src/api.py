@@ -184,7 +184,7 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         return svc.session_summary(session_id)
 
     @app.get("/lecturers/{lecturer_id}/sessions")
-    def list_lecturer_sessions(lecturer_id: int, status: str | None = None, svc: AttendanceService = Depends(get_service)):
+    def list_lecturer_sessions(lecturer_id: int, status: str | None = "submitted", svc: AttendanceService = Depends(get_service)):
         return svc.list_sessions_for_lecturer(lecturer_id=lecturer_id, status=status)
 
     return app

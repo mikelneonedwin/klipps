@@ -124,16 +124,16 @@ def test_process_video_marks_present_absent_and_flags_unknown_for_review(tmp_pat
     svc = make_service(tmp_path)
     lecturer, alice, bobby, course, session = seed_basic(svc)
 
-    # 10 -> alice, 30 -> unknown/review, no bobby frame => bobby absent.
+    # 10 -> alice, 30 -> unknown/review, no bobby frame => bobby flagged for review.
     video = make_video([10, 30, 10], tmp_path)
     result = svc.process_session_video(session_id=session["id"], actor_user_id=alice["id"], video_bytes=video, frame_stride=1)
 
     records = {(r["student_id"], r["status"]): r for r in result["records"] if r["student_id"] is not None}
     assert (alice["id"], "present") in records
-    assert (bobby["id"], "absent") in records
+    assert (bobby["id"], "review") in records
     review = [r for r in result["records"] if r["status"] == "review"]
-    assert len(review) == 1
-    assert review[0]["student_id"] is None
+    assert any(r["student_id"] is None for r in review)
+    assert any(r["student_id"] == bobby["id"] for r in review)
 
 
 def test_resolve_no_face_student_review_can_be_marked_present(tmp_path):
@@ -163,12 +163,22 @@ def test_resolve_review_and_submit(tmp_path):
     video = make_video([10, 30], tmp_path)
     result = svc.process_session_video(session_id=session["id"], actor_user_id=alice["id"], video_bytes=video, frame_stride=1)
 
-    review = [r for r in result["records"] if r["status"] == "review"][0]
+    # dismiss unknown face detection
+    unknown_review = [r for r in result["records"] if r["status"] == "review" and r["student_id"] is None][0]
     svc.resolve_review_record(
         session_id=session["id"],
-        record_id=review["id"],
+        record_id=unknown_review["id"],
         actor_user_id=alice["id"],
         student_id=None,
+        mark_present=False,
+    )
+    # resolve unidentified enrolled student as absent
+    bobby_review = [r for r in svc.get_session(session["id"])["records"] if r["status"] == "review" and r["student_id"] == bobby["id"]][0]
+    svc.resolve_review_record(
+        session_id=session["id"],
+        record_id=bobby_review["id"],
+        actor_user_id=alice["id"],
+        student_id=bobby["id"],
         mark_present=False,
     )
     submitted = svc.submit_session(session_id=session["id"], actor_user_id=alice["id"])
