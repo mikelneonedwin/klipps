@@ -125,6 +125,7 @@ class AttendanceService:
             suffix = ".jpg"
         photo_path = self.faces_dir / f"user_{user_id}{suffix}"
         tmp_path = photo_path.with_suffix(photo_path.suffix + ".tmp")
+        old_photo_path = Path(user["face_photo_path"]) if user["face_photo_path"] else None
         try:
             tmp_path.write_bytes(image_bytes)
             self.conn.execute(
@@ -138,6 +139,8 @@ class AttendanceService:
             if tmp_path.exists():
                 tmp_path.unlink()
             raise
+        if old_photo_path and old_photo_path != photo_path and old_photo_path.exists():
+            old_photo_path.unlink()
         return self.get_user(user_id)
 
     def assign_course_rep(self, *, lecturer_id: int, student_id: int, course_id: int, is_course_rep: bool = True) -> dict[str, Any]:
