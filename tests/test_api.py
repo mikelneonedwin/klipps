@@ -93,7 +93,9 @@ def test_api_end_to_end_flow(tmp_path):
     assert r.status_code == 200
     body = r.json()
     assert any(rec["status"] == "present" and rec["student_id"] == alice["id"] for rec in body["records"])
-    assert any(rec["status"] == "absent" and rec["student_id"] == bobby["id"] for rec in body["records"])
+    bobby_rows = [rec for rec in body["records"] if rec["student_id"] == bobby["id"]]
+    assert len(bobby_rows) == 1
+    assert bobby_rows[0]["status"] == "absent"
     review = [rec for rec in body["records"] if rec["status"] == "review"][0]
 
     r = client.post(f"/sessions/{session['id']}/records/{review['id']}/resolve", json={"actor_user_id": alice["id"], "mark_present": False})
