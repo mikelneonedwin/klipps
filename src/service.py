@@ -47,6 +47,7 @@ class MatchResult:
     student_id: int | None
     confidence: float
     note: str
+    best_candidate_id: int | None = None
 
 
 def _encode_embedding(vector: np.ndarray) -> bytes:
@@ -476,10 +477,10 @@ class AttendanceService:
             return MatchResult(None, 0.0, "No registered student faces available.")
         margin = best_score - second_score if second_score >= 0 else best_score
         if best_score < threshold:
-            return MatchResult(None, best_score, f"Best match below confidence threshold (best_student_id={best_id}, score={best_score:.3f}).")
+            return MatchResult(None, best_score, f"Best match below confidence threshold (best_student_id={best_id}, score={best_score:.3f}).", best_id)
         if second_score >= 0 and margin < AMBIGUITY_MARGIN:
-            return MatchResult(None, best_score, f"Ambiguous match (best_student_id={best_id}, score={best_score:.3f}, margin={margin:.3f}).")
-        return MatchResult(best_id, best_score, "Matched.")
+            return MatchResult(None, best_score, f"Ambiguous match (best_student_id={best_id}, score={best_score:.3f}, margin={margin:.3f}).", best_id)
+        return MatchResult(best_id, best_score, "Matched.", best_id)
 
     def _scan_video(
         self,
@@ -516,12 +517,17 @@ class AttendanceService:
                         "det_score": round(face.score, 4),
                     }
                     if match.student_id is None:
+                        review_evidence = {
+                            **evidence,
+                            "note": match.note,
+                            "best_candidate_student_id": match.best_candidate_id,
+                        }
                         review_items.append(
                             {
                                 "student_id": None,
                                 "status": "review",
                                 "confidence": match.confidence,
-                                "evidence": {**evidence, "note": match.note},
+                                "evidence": review_evidence,
                             }
                         )
                         continue
