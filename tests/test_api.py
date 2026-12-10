@@ -4,8 +4,8 @@ import cv2
 import numpy as np
 from fastapi.testclient import TestClient
 
-from klipp.api import create_app
-from klipp.face_engine import DetectedFace, normalize_embedding
+from src.api import create_app
+from src.face_engine import DetectedFace, normalize_embedding
 
 
 class FakeFaceEngine:

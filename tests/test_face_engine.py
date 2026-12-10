@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from klipp.face_engine import cosine_similarity, normalize_embedding
+from src.face_engine import cosine_similarity, normalize_embedding
 
 
 def test_normalize_embedding_returns_unit_vector():
