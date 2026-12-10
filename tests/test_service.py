@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from src.db import connect, init_db
@@ -41,7 +43,8 @@ def test_register_user_and_face(tmp_path):
     updated = svc.register_face(user_id=student["id"], actor_user_id=student["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.jpg")
     assert updated["has_face"] is True
     assert updated["has_face_photo"] is True
-    assert updated["face_photo_path"].endswith("user_1.jpg")
+    assert "user_1_" in updated["face_photo_path"]
+    assert updated["face_photo_path"].endswith(".jpg")
 
 
 def test_replaced_face_photo_removes_old_file(tmp_path):
@@ -49,10 +52,10 @@ def test_replaced_face_photo_removes_old_file(tmp_path):
     student = svc.create_user(name="Alice", email="alice@example.com", reg_number="STU001", role="student")
     first = svc.register_face(user_id=student["id"], actor_user_id=student["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.jpg")
     second = svc.register_face(user_id=student["id"], actor_user_id=student["id"], image_bytes=make_face_image((0, 0, 255)), filename="alice.png")
-    assert first["face_photo_path"].endswith("user_1.jpg")
-    assert second["face_photo_path"].endswith("user_1.png")
-    assert not (svc.faces_dir / "user_1.jpg").exists()
-    assert (svc.faces_dir / "user_1.png").exists()
+    assert "user_1_" in first["face_photo_path"] and first["face_photo_path"].endswith(".jpg")
+    assert "user_1_" in second["face_photo_path"] and second["face_photo_path"].endswith(".png")
+    assert not Path(first["face_photo_path"]).exists()
+    assert Path(second["face_photo_path"]).exists()
 
 
 def test_lecturer_face_assist_requires_enrollment(tmp_path):

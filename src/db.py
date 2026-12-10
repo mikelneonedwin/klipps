@@ -9,6 +9,41 @@ from pathlib import Path
 from typing import Iterator
 
 
+class _LockedCursor:
+    """Cursor wrapper that holds the connection lock while rows are fetched."""
+
+    def __init__(self, cursor, lock: threading.RLock):
+        self._cursor = cursor
+        self._lock = lock
+
+    def fetchone(self):
+        with self._lock:
+            return self._cursor.fetchone()
+
+    def fetchall(self):
+        with self._lock:
+            return self._cursor.fetchall()
+
+    def fetchmany(self, size=None):
+        with self._lock:
+            return self._cursor.fetchmany(size) if size is not None else self._cursor.fetchmany()
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+    @property
+    def lastrowid(self):
+        return self._cursor.lastrowid
+
+    @property
+    def description(self):
+        return self._cursor.description
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
 class LockedConnection:
     """Serialises access to a single shared SQLite connection.
 
@@ -24,11 +59,15 @@ class LockedConnection:
 
     def execute(self, *args, **kwargs):
         with self._lock:
-            return self._conn.execute(*args, **kwargs)
+            return _LockedCursor(self._conn.execute(*args, **kwargs), self._lock)
 
     def executescript(self, *args, **kwargs):
         with self._lock:
             return self._conn.executescript(*args, **kwargs)
+
+    def cursor(self, *args, **kwargs):
+        with self._lock:
+            return self._conn.cursor(*args, **kwargs)
 
     def commit(self) -> None:
         with self._lock:

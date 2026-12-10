@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -196,20 +197,21 @@ class AttendanceService:
         suffix = Path(filename).suffix.lower() or ".jpg"
         if suffix not in FACE_PHOTO_SUFFIXES:
             suffix = ".jpg"
-        photo_path = self.faces_dir / f"user_{user_id}{suffix}"
-        tmp_path = photo_path.with_suffix(photo_path.suffix + ".tmp")
+        # Content-addressed name: a re-upload never overwrites the old file, so
+        # a failed DB update cannot destroy the previously registered photo.
+        digest = hashlib.sha256(image_bytes).hexdigest()[:12]
+        photo_path = self.faces_dir / f"user_{user_id}_{digest}{suffix}"
         old_photo_path = Path(user["face_photo_path"]) if user["face_photo_path"] else None
-        tmp_path.write_bytes(image_bytes)
+        photo_path.write_bytes(image_bytes)
         try:
             with self.conn.transaction():
-                tmp_path.replace(photo_path)
                 self.conn.execute(
                     "UPDATE users SET face_embedding = ?, face_photo = ?, face_photo_path = ? WHERE id = ?",
                     (_encode_embedding(embedding), sqlite3.Binary(image_bytes), str(photo_path), user_id),
                 )
         except Exception:
-            if tmp_path.exists():
-                tmp_path.unlink()
+            if photo_path.exists():
+                photo_path.unlink()
             raise
         if old_photo_path and old_photo_path != photo_path and old_photo_path.exists():
             old_photo_path.unlink()
@@ -596,30 +598,33 @@ class AttendanceService:
         match_threshold = _validate_match_threshold(match_threshold)
 
         video_path = self.videos_dir / f"session_{session_id}_{Path(filename).name}"
-        committed = False
+        # Claim the session atomically before inference. Inference (OpenCV decode
+        # plus InsightFace) is slow, so it must not run while the DB lock is held.
+        with self.conn.transaction():
+            claimed = self.conn.execute(
+                "UPDATE attendance_sessions SET video_path = ? WHERE id = ? AND status = 'draft' AND video_path IS NULL",
+                (str(video_path), session_id),
+            )
+            if claimed.rowcount != 1:
+                raise AttendanceError("This session already has an uploaded video or cannot be reprocessed.")
+            existing = self.conn.execute(
+                "SELECT COUNT(*) AS c FROM attendance_records WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if existing is not None and int(existing["c"]) > 0:
+                self.conn.execute("UPDATE attendance_sessions SET video_path = NULL WHERE id = ?", (session_id,))
+                raise AttendanceError("This session already has attendance records. Resolve or submit the existing session instead of reprocessing it.")
+            enrolled_students = self._load_enrolled_students(course_id=int(session["course_id"]))
+
+        matchable_students = [s for s in enrolled_students if s["embedding"] is not None]
         try:
+            present, review_items = self._scan_video(
+                video_bytes=video_bytes,
+                video_path=video_path,
+                matchable_students=matchable_students,
+                frame_stride=frame_stride,
+                threshold=match_threshold,
+            )
             with self.conn.transaction():
-                # Claim this session before inference so concurrent uploads cannot both pass.
-                claimed = self.conn.execute(
-                    "UPDATE attendance_sessions SET video_path = ? WHERE id = ? AND status = 'draft' AND video_path IS NULL",
-                    (str(video_path), session_id),
-                )
-                if claimed.rowcount != 1:
-                    raise AttendanceError("This session already has an uploaded video or cannot be reprocessed.")
-                existing = self.conn.execute(
-                    "SELECT COUNT(*) AS c FROM attendance_records WHERE session_id = ?", (session_id,)
-                ).fetchone()
-                if existing is not None and int(existing["c"]) > 0:
-                    raise AttendanceError("This session already has attendance records. Resolve or submit the existing session instead of reprocessing it.")
-                enrolled_students = self._load_enrolled_students(course_id=int(session["course_id"]))
-                matchable_students = [s for s in enrolled_students if s["embedding"] is not None]
-                present, review_items = self._scan_video(
-                    video_bytes=video_bytes,
-                    video_path=video_path,
-                    matchable_students=matchable_students,
-                    frame_stride=frame_stride,
-                    threshold=match_threshold,
-                )
                 self._persist_video_results(
                     session_id=session_id,
                     enrolled_students=enrolled_students,
@@ -627,15 +632,16 @@ class AttendanceService:
                     review_items=review_items,
                 )
                 self.conn.execute(
-                    "UPDATE attendance_sessions SET video_path = ?, status = 'draft' WHERE id = ?",
-                    (str(video_path), session_id),
+                    "UPDATE attendance_sessions SET status = 'draft' WHERE id = ?",
+                    (session_id,),
                 )
-            committed = True
-            return self.get_session(session_id)
         except Exception:
-            if not committed and video_path.exists():
+            with self.conn.transaction():
+                self.conn.execute("UPDATE attendance_sessions SET video_path = NULL WHERE id = ?", (session_id,))
+            if video_path.exists():
                 video_path.unlink()
             raise
+        return self.get_session(session_id)
 
     def resolve_review_record(self, *, session_id: int, record_id: int, actor_user_id: int, student_id: int | None, mark_present: bool) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
