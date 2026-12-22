@@ -1,10 +1,26 @@
 from __future__ import annotations
 
+import time
+
 from fastapi.testclient import TestClient
 
 from src.api import create_app
 
 from .helpers import FakeFaceEngine, make_face_image, make_video
+
+
+def wait_for_processing(client: TestClient, session_id: int, actor_id: int, timeout: float = 5.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        response = client.get(f"/sessions/{session_id}/status", params={"actor_user_id": actor_id})
+        assert response.status_code == 200, response.text
+        last = response.json()
+        if last["status"] != "processing":
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"Session stayed in processing: {last}")
+
 
 
 def test_api_end_to_end_flow(tmp_path):
@@ -52,8 +68,11 @@ def test_api_end_to_end_flow(tmp_path):
         files={"video": ("class.mp4", video, "video/mp4")},
         data={"actor_user_id": str(alice["id"])},
     )
-    assert r.status_code == 200
-    body = r.json()
+    assert r.status_code == 202
+    assert r.json() == {"session_id": session["id"], "status": "processing"}
+    status = wait_for_processing(client, session["id"], alice["id"])
+    assert status == {"session_id": session["id"], "status": "draft", "processing_error": None}
+    body = client.get(f"/sessions/{session['id']}", params={"actor_user_id": alice["id"]}).json()
     assert any(rec["status"] == "present" and rec["student_id"] == alice["id"] for rec in body["records"])
     bobby_rows = [rec for rec in body["records"] if rec["student_id"] == bobby["id"]]
     assert len(bobby_rows) == 1
@@ -88,6 +107,76 @@ def test_api_end_to_end_flow(tmp_path):
 
     r = client.get(f"/lecturers/{lecturer['id']}/sessions", params={"status": "submitted", "actor_user_id": alice["id"]})
     assert r.status_code == 403
+
+    r = client.get(f"/students/{bobby['id']}/attendance", params={"actor_user_id": bobby["id"]})
+    assert r.status_code == 200
+    history = r.json()
+    assert len(history) == 1
+    assert history[0]["session_id"] == session["id"]
+    assert history[0]["course_code"] == "CSC101"
+    assert history[0]["status"] == "present"
+
+    r = client.get(f"/students/{bobby['id']}/attendance", params={"actor_user_id": alice["id"]})
+    assert r.status_code == 403
+
+
+def test_api_video_failure_returns_session_to_draft_with_error(tmp_path):
+    app = create_app(db_path=tmp_path / "attendance.db", face_engine=FakeFaceEngine())
+    client = TestClient(app)
+    lecturer = client.post("/users", json={"name": "Lecturer", "email": "lec@example.com", "reg_number": "LEC1", "role": "lecturer"}).json()
+    alice = client.post("/users", json={"name": "Alice", "email": "alice@example.com", "reg_number": "STU1", "role": "student"}).json()
+    course = client.post("/courses", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
+    client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "student_id": alice["id"]})
+    client.post(f"/lecturers/{lecturer['id']}/course-reps/{alice['id']}", json={"course_id": course["id"], "actor_user_id": lecturer["id"]})
+    session = client.post("/sessions", json={"course_id": course["id"], "created_by": alice["id"], "metadata": {}}).json()
+
+    response = client.post(
+        f"/sessions/{session['id']}/video",
+        files={"video": ("broken.mp4", b"this is not a video", "video/mp4")},
+        data={"actor_user_id": str(alice["id"])},
+    )
+    assert response.status_code == 202
+
+    status = wait_for_processing(client, session["id"], alice["id"])
+    assert status["status"] == "draft"
+    assert "Could not open the uploaded video" in status["processing_error"]
+    detail = client.get(f"/sessions/{session['id']}", params={"actor_user_id": alice["id"]}).json()
+    assert detail["records"] == []
+
+
+def test_api_course_and_session_lifecycle(tmp_path):
+    app = create_app(db_path=tmp_path / "attendance.db", face_engine=FakeFaceEngine())
+    client = TestClient(app)
+    lecturer = client.post("/users", json={"name": "Lecturer", "email": "lec@example.com", "reg_number": "LEC1", "role": "lecturer"}).json()
+    other = client.post("/users", json={"name": "Other", "email": "other@example.com", "reg_number": "LEC2", "role": "lecturer"}).json()
+    alice = client.post("/users", json={"name": "Alice", "email": "alice@example.com", "reg_number": "STU1", "role": "student"}).json()
+    bobby = client.post("/users", json={"name": "Bobby", "email": "bobby@example.com", "reg_number": "STU2", "role": "student"}).json()
+    course = client.post("/courses", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
+    for student in (alice, bobby):
+        client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "student_id": student["id"]})
+    client.post(f"/lecturers/{lecturer['id']}/course-reps/{alice['id']}", json={"course_id": course["id"], "actor_user_id": lecturer["id"]})
+    session = client.post("/sessions", json={"course_id": course["id"], "created_by": alice["id"], "metadata": {}}).json()
+
+    denied = client.delete(
+        f"/courses/{course['id']}/enrollments/{bobby['id']}",
+        params={"lecturer_id": other["id"], "actor_user_id": other["id"]},
+    )
+    assert denied.status_code == 403
+
+    unenrolled = client.delete(
+        f"/courses/{course['id']}/enrollments/{bobby['id']}",
+        params={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"]},
+    )
+    assert unenrolled.status_code == 200
+    assert unenrolled.json()["removed"] is True
+
+    removed = client.delete(f"/sessions/{session['id']}", params={"actor_user_id": alice["id"]})
+    assert removed.status_code == 200
+    assert client.get(f"/sessions/{session['id']}", params={"actor_user_id": alice["id"]}).status_code == 404
+
+    deleted = client.delete(f"/courses/{course['id']}", params={"actor_user_id": lecturer["id"]})
+    assert deleted.status_code == 200
+    assert client.get("/courses").json() == []
 
 
 def test_assign_course_rep_requires_matching_actor(tmp_path):

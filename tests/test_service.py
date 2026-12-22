@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
 
 from src.db import connect, init_db
-from src.service import AttendanceError, AttendanceService
+from src.service import AttendanceError, AttendanceService, NotFoundError, PermissionDeniedError
 
 from .helpers import FakeFaceEngine, make_face_image, make_video
 
@@ -331,7 +332,7 @@ def test_failed_identical_video_reprocess_preserves_previous_file_and_records(tm
     )
     svc.conn.commit()
 
-    with pytest.raises(sqlite3.IntegrityError, match="injected attendance insert failure"):
+    with pytest.raises(AttendanceError, match="injected attendance insert failure"):
         svc.process_session_video(
             session_id=session["id"],
             actor_user_id=alice["id"],
@@ -346,9 +347,22 @@ def test_failed_identical_video_reprocess_preserves_previous_file_and_records(tm
             (session["id"],),
         ).fetchall()
     ]
+    failed = svc.get_session(session["id"])
     assert Path(video_path).read_bytes() == video_bytes
     assert records_after == records_before
-    assert svc.get_session(session["id"])["status"] == "draft"
+    assert failed["status"] == "draft"
+    assert failed["processing_error"] == "injected attendance insert failure"
+
+    svc.conn.execute("DROP TRIGGER fail_record_insert")
+    svc.conn.commit()
+    recovered = svc.process_session_video(
+        session_id=session["id"],
+        actor_user_id=alice["id"],
+        video_bytes=video_bytes,
+        frame_stride=1,
+    )
+    assert recovered["status"] == "draft"
+    assert recovered["processing_error"] is None
 
 
 def test_video_processing_rechecks_rep_after_inference(tmp_path, monkeypatch):
@@ -468,7 +482,9 @@ def test_stale_processing_session_is_reset_on_startup(tmp_path):
     svc.conn.execute("UPDATE attendance_sessions SET status = 'processing' WHERE id = ?", (session["id"],))
     svc.conn.commit()
     init_db(svc.conn)
-    assert svc.get_session(session["id"])["status"] == "draft"
+    stale = svc.get_session(session["id"])
+    assert stale["status"] == "draft"
+    assert "interrupted" in stale["processing_error"]
 
 
 def test_list_users_rejects_unknown_role(tmp_path):
@@ -618,3 +634,252 @@ def test_non_rep_cannot_process_or_submit(tmp_path):
     svc.resolve_review_record(session_id=session["id"], record_id=review["id"], actor_user_id=alice["id"], student_id=None, mark_present=False)
     with pytest.raises(AttendanceError, match="course representative"):
         svc.submit_session(session_id=session["id"], actor_user_id=charlie["id"])
+
+
+def test_second_video_upload_is_rejected_while_processing(tmp_path, monkeypatch):
+    svc = make_service(tmp_path)
+    _, alice, _, _, session = seed_basic(svc)
+    video = make_video([10], tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    original = svc._run_video_job
+
+    def blocking_job(**kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(**kwargs)
+
+    monkeypatch.setattr(svc, "_run_video_job", blocking_job)
+    accepted = svc.start_session_video_processing(
+        session_id=session["id"],
+        actor_user_id=alice["id"],
+        video_bytes=video,
+        frame_stride=1,
+    )
+    assert accepted == {"session_id": session["id"], "status": "processing"}
+    assert entered.wait(5)
+
+    with pytest.raises(AttendanceError, match="being processed"):
+        svc.start_session_video_processing(
+            session_id=session["id"],
+            actor_user_id=alice["id"],
+            video_bytes=video,
+            frame_stride=1,
+        )
+
+    release.set()
+    svc.wait_for_video_jobs(timeout=5)
+    assert svc.get_session(session["id"])["status"] == "draft"
+
+
+def test_session_status_reports_processing_state_and_error(tmp_path):
+    svc = make_service(tmp_path)
+    _, alice, _, _, session = seed_basic(svc)
+    outsider = svc.create_user(name="Outsider", email="outsider@example.com", reg_number="STU009", role="student")
+    svc.conn.execute(
+        "UPDATE attendance_sessions SET status = 'processing', processing_error = 'engine crashed' WHERE id = ?",
+        (session["id"],),
+    )
+    svc.conn.commit()
+
+    assert svc.session_status(session_id=session["id"], actor_user_id=alice["id"]) == {
+        "session_id": session["id"],
+        "status": "processing",
+        "processing_error": "engine crashed",
+    }
+    with pytest.raises(PermissionDeniedError):
+        svc.session_status(session_id=session["id"], actor_user_id=outsider["id"])
+
+
+def test_unenroll_guards_and_cleans_representative(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer, alice, bobby, course, _ = seed_basic(svc)
+    other = svc.create_user(name="Other", email="other@example.com", reg_number="LEC002", role="lecturer")
+
+    with pytest.raises(AttendanceError, match="own courses"):
+        svc.unenroll_student(
+            lecturer_id=other["id"],
+            actor_user_id=other["id"],
+            course_id=course["id"],
+            student_id=bobby["id"],
+        )
+
+    result = svc.unenroll_student(
+        lecturer_id=lecturer["id"],
+        actor_user_id=lecturer["id"],
+        course_id=course["id"],
+        student_id=alice["id"],
+    )
+    assert result == {"course_id": course["id"], "student_id": alice["id"], "removed": True}
+    saved = svc.list_courses()[0]
+    assert alice["id"] not in saved["enrolled_student_ids"]
+    assert alice["id"] not in saved["course_rep_student_ids"]
+    assert svc.get_user(alice["id"])["is_course_rep"] is False
+
+    with pytest.raises(NotFoundError, match="Enrollment not found"):
+        svc.unenroll_student(
+            lecturer_id=lecturer["id"],
+            actor_user_id=lecturer["id"],
+            course_id=course["id"],
+            student_id=alice["id"],
+        )
+
+
+def test_unenroll_blocks_open_session_records_but_keeps_submitted_history(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer, alice, bobby, course, session = seed_basic(svc)
+    svc.process_session_video(
+        session_id=session["id"],
+        actor_user_id=alice["id"],
+        video_bytes=make_video([10], tmp_path),
+        frame_stride=1,
+    )
+
+    with pytest.raises(AttendanceError, match="open session"):
+        svc.unenroll_student(
+            lecturer_id=lecturer["id"],
+            actor_user_id=lecturer["id"],
+            course_id=course["id"],
+            student_id=bobby["id"],
+        )
+
+    svc.submit_session(session_id=session["id"], actor_user_id=alice["id"])
+    svc.unenroll_student(
+        lecturer_id=lecturer["id"],
+        actor_user_id=lecturer["id"],
+        course_id=course["id"],
+        student_id=bobby["id"],
+    )
+    history = svc.list_student_attendance(student_id=bobby["id"], actor_user_id=bobby["id"])
+    assert len(history) == 1
+    assert history[0]["session_id"] == session["id"]
+    assert history[0]["status"] == "absent"
+
+
+def test_delete_draft_session_removes_records_and_video(tmp_path):
+    svc = make_service(tmp_path)
+    _, alice, _, _, session = seed_basic(svc)
+    svc.process_session_video(
+        session_id=session["id"],
+        actor_user_id=alice["id"],
+        video_bytes=make_video([10], tmp_path),
+        frame_stride=1,
+    )
+    video_path = svc.conn.execute(
+        "SELECT video_path FROM attendance_sessions WHERE id = ?", (session["id"],)
+    ).fetchone()["video_path"]
+
+    assert svc.delete_session(session_id=session["id"], actor_user_id=alice["id"]) == {
+        "session_id": session["id"],
+        "deleted": True,
+    }
+    assert not Path(video_path).exists()
+    assert svc.conn.execute(
+        "SELECT COUNT(*) AS count FROM attendance_records WHERE session_id = ?", (session["id"],)
+    ).fetchone()["count"] == 0
+    with pytest.raises(NotFoundError):
+        svc.get_session(session["id"])
+
+
+def test_delete_session_guards_access_and_submitted(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer, alice, _, _, session = seed_basic(svc)
+    outsider = svc.create_user(name="Outsider", email="outsider@example.com", reg_number="STU009", role="student")
+
+    with pytest.raises(PermissionDeniedError, match="course lecturer or assigned"):
+        svc.delete_session(session_id=session["id"], actor_user_id=outsider["id"])
+
+    svc.process_session_video(
+        session_id=session["id"],
+        actor_user_id=alice["id"],
+        video_bytes=make_video([10], tmp_path),
+        frame_stride=1,
+    )
+    svc.submit_session(session_id=session["id"], actor_user_id=alice["id"])
+    with pytest.raises(AttendanceError, match="Submitted"):
+        svc.delete_session(session_id=session["id"], actor_user_id=lecturer["id"])
+
+
+def test_delete_course_requires_owner_and_refuses_submitted(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer, alice, _, course, session = seed_basic(svc)
+    other = svc.create_user(name="Other", email="other@example.com", reg_number="LEC002", role="lecturer")
+
+    with pytest.raises(AttendanceError, match="owning lecturer"):
+        svc.delete_course(course_id=course["id"], actor_user_id=other["id"])
+
+    svc.process_session_video(
+        session_id=session["id"],
+        actor_user_id=alice["id"],
+        video_bytes=make_video([10], tmp_path),
+        frame_stride=1,
+    )
+    svc.submit_session(session_id=session["id"], actor_user_id=alice["id"])
+    with pytest.raises(AttendanceError, match="submitted attendance"):
+        svc.delete_course(course_id=course["id"], actor_user_id=lecturer["id"])
+
+
+def test_delete_course_removes_draft_sessions_records_and_roster(tmp_path):
+    svc = make_service(tmp_path)
+    lecturer, alice, _, course, session = seed_basic(svc)
+    svc.process_session_video(
+        session_id=session["id"],
+        actor_user_id=alice["id"],
+        video_bytes=make_video([10], tmp_path),
+        frame_stride=1,
+    )
+    video_path = svc.conn.execute(
+        "SELECT video_path FROM attendance_sessions WHERE id = ?", (session["id"],)
+    ).fetchone()["video_path"]
+
+    assert svc.delete_course(course_id=course["id"], actor_user_id=lecturer["id"]) == {
+        "course_id": course["id"],
+        "deleted": True,
+    }
+    assert not Path(video_path).exists()
+    assert svc.list_courses() == []
+    for table in ("attendance_sessions", "attendance_records", "enrollments", "course_representatives"):
+        assert svc.conn.execute(f"SELECT COUNT(*) AS count FROM {table}").fetchone()["count"] == 0
+
+
+def test_student_attendance_history_is_self_scoped_and_submitted_only(tmp_path):
+    svc = make_service(tmp_path)
+    _, alice, bobby, _, session = seed_basic(svc)
+    svc.process_session_video(
+        session_id=session["id"],
+        actor_user_id=alice["id"],
+        video_bytes=make_video([10], tmp_path),
+        frame_stride=1,
+    )
+
+    assert svc.list_student_attendance(student_id=bobby["id"], actor_user_id=bobby["id"]) == []
+
+    svc.submit_session(session_id=session["id"], actor_user_id=alice["id"])
+    history = svc.list_student_attendance(student_id=bobby["id"], actor_user_id=bobby["id"])
+    assert len(history) == 1
+    assert history[0]["course_code"] == "CSC101"
+    assert history[0]["status"] == "absent"
+
+    with pytest.raises(PermissionDeniedError, match="own attendance"):
+        svc.list_student_attendance(student_id=bobby["id"], actor_user_id=alice["id"])
+
+
+def test_claim_is_released_when_job_cannot_be_queued(tmp_path, monkeypatch):
+    svc = make_service(tmp_path)
+    _, alice, _, _, session = seed_basic(svc)
+
+    def fail_submit(*args, **kwargs):
+        raise RuntimeError("executor is shut down")
+
+    monkeypatch.setattr(svc, "_submit_video_job", fail_submit)
+    with pytest.raises(AttendanceError, match="Could not start video processing"):
+        svc.start_session_video_processing(
+            session_id=session["id"],
+            actor_user_id=alice["id"],
+            video_bytes=make_video([10], tmp_path),
+            frame_stride=1,
+        )
+
+    failed = svc.get_session(session["id"])
+    assert failed["status"] == "draft"
+    assert failed["processing_error"] == "Could not start video processing."

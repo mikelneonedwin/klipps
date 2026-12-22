@@ -8,9 +8,12 @@ const state = {
   actorId: Number(localStorage.getItem("klipps.actor")) || null,
   route: { view: "overview", sessionId: null, courseId: null, from: null },
   focusUserId: null,
+  peopleQuery: "",
+  coursesQuery: "",
 };
 
 let processing = false;
+let processingPoll = null;
 
 const $ = (sel) => document.querySelector(sel);
 const view = () => $("#view");
@@ -128,6 +131,57 @@ function canAssistFace(me, person) {
     Number(course.lecturer_id) === me.id && (course.enrolled_student_ids || []).includes(person.id));
 }
 
+function stopProcessingPoll() {
+  if (processingPoll) {
+    clearTimeout(processingPoll);
+    processingPoll = null;
+  }
+}
+
+const PROCESSING_POLL_MS = 1500;
+const PROCESSING_POLL_LIMIT_MS = 10 * 60 * 1000;
+
+function startProcessingPoll(sessionId) {
+  stopProcessingPoll();
+  const startedAt = Date.now();
+  let consecutiveFailures = 0;
+  const stopWithMessage = (message) => {
+    stopProcessingPoll();
+    const label = document.querySelector("#processing-label");
+    if (label) label.textContent = message;
+    toast(message, true);
+  };
+  const tick = async () => {
+    processingPoll = null;
+    if (state.route.sessionId !== sessionId) return;
+    if (Date.now() - startedAt > PROCESSING_POLL_LIMIT_MS) {
+      stopWithMessage("Processing is taking longer than expected. Reload the page to check again.");
+      return;
+    }
+    try {
+      const status = await api(`/sessions/${sessionId}/status?${actorParams()}`);
+      consecutiveFailures = 0;
+      if (state.route.sessionId !== sessionId) return;
+      if (status.status !== "processing") {
+        if (status.processing_error) toast(status.processing_error, true);
+        else toast("Recording processed.");
+        await routeFromHash();
+        return;
+      }
+    } catch (err) {
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= 5) {
+        stopWithMessage(`Could not check processing status: ${err.message}`);
+        return;
+      }
+    }
+    if (state.route.sessionId === sessionId) {
+      processingPoll = setTimeout(tick, PROCESSING_POLL_MS);
+    }
+  };
+  processingPoll = setTimeout(tick, PROCESSING_POLL_MS);
+}
+
 /* ---------- routing ---------- */
 
 const TOP_LEVEL_ROUTES = new Set(["overview", "people", "courses", "inbox", "attendance"]);
@@ -185,6 +239,7 @@ let routeToken = 0;
 
 async function route() {
   const token = ++routeToken;
+  stopProcessingPoll();
   const timer = setTimeout(() => {
     if (token === routeToken) view().innerHTML = skeletonHTML();
   }, 120);
@@ -298,6 +353,14 @@ async function renderOverview() {
   const myCourses = coursesForActor();
   const hasFace = Boolean(me.has_face);
   const isLecturer = me.role === "lecturer";
+  let myAttendance = [];
+  if (me.role === "student") {
+    try {
+      myAttendance = await api(`/students/${me.id}/attendance?actor_user_id=${me.id}`);
+    } catch (err) {
+      myAttendance = [];
+    }
+  }
   const intro = isLecturer
     ? "Manage course rosters and review attendance submitted by course representatives."
     : "Your course representative can record class attendance here after a lecturer assigns them.";
@@ -338,6 +401,21 @@ async function renderOverview() {
           ${!isLecturer ? `<button class="text-button" data-go="register">Attendance <span aria-hidden="true">→</span></button>` : ""}
         </div>`).join("")}</div>` : `<div class="empty-state"><strong>No course access yet</strong><p>${isLecturer ? "Create your first course and enroll students." : "Your lecturer will assign your courses and representative role."}</p></div>`}
     </section>
+    ${me.role === "student" ? `<section class="section-block">
+      <div class="section-heading">
+        <div><p class="eyebrow">MY ATTENDANCE</p><h2>Submitted attendance</h2></div>
+        <span class="status-pill status-neutral">${myAttendance.length} ${myAttendance.length === 1 ? "record" : "records"}</span>
+      </div>
+      ${myAttendance.length ? `<div class="table-wrap"><table>
+        <thead><tr><th scope="col">Date</th><th scope="col">Course</th><th scope="col">Session</th><th scope="col">Attendance</th></tr></thead>
+        <tbody>${myAttendance.map((record) => `<tr>
+          <td class="mono">${esc(formatDate(record.session_date))}</td>
+          <td><strong>${esc(record.course_code)}</strong> <span class="muted">${esc(record.canonical_course_title || "")}</span></td>
+          <td>${esc(record.course_name || record.course_title || "Session")}</td>
+          <td>${mark(record.status)}</td>
+        </tr>`).join("")}</tbody>
+      </table></div>` : `<div class="empty-state"><strong>No submitted attendance yet</strong><p>When a course representative submits a session, your record appears here.</p></div>`}
+    </section>` : ""}
     <p class="prototype-note"><strong>Prototype mode:</strong> there is no sign-in yet. Use the identity selector above to test the lecturer and student journeys.</p>`;
 
   view().querySelectorAll("[data-go]").forEach((button) => {
@@ -481,15 +559,17 @@ async function renderSession(sessionId) {
   const me = actor();
   const records = s.records || [];
   const isDraft = s.status === "draft";
+  const isProcessing = s.status === "processing";
   const course = state.courses.find((c) => c.id === s.course_id);
   const isRep = Boolean(me && course && me.role === "student" && (course.course_rep_student_ids || []).includes(me.id));
   const canAct = isDraft && isRep;
+  const canDelete = isDraft && Boolean(me) && (isRep || (me.role === "lecturer" && course && Number(course.lecturer_id) === me.id));
   const enrolled = course ? (course.enrolled_student_ids || []).map((id) => ({ id, name: userName(id) })) : [];
   const metaBits = Object.entries(s.metadata || {})
     .filter(([k, v]) => !["course_name", "course_title", "course_code"].includes(k) && v !== "")
     .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`);
   const reviewCount = records.filter((record) => record.status === "review").length;
-  const stage = s.status === "submitted" ? 3 : records.length ? (reviewCount ? 2 : 3) : 1;
+  const stage = s.status === "submitted" ? 3 : isProcessing ? 2 : records.length ? (reviewCount ? 2 : 3) : 1;
 
   const recordRows = records.map((r) => {
     const name = r.student_name
@@ -534,6 +614,10 @@ async function renderSession(sessionId) {
       const [label, ...value] = bit.split(": ");
       return `<div><dt>${esc(label)}</dt><dd>${esc(value.join(": "))}</dd></div>`;
     }).join("")}</dl>` : ""}
+    ${s.processing_error ? `<div class="card processing-error" role="alert">
+      <strong>Video processing failed</strong>
+      <p>${esc(s.processing_error)}</p>
+    </div>` : ""}
 
     <ol class="session-progress" aria-label="Attendance session progress">
       <li class="${stage >= 1 ? "is-current" : ""}"><span>1</span>Upload video</li>
@@ -541,11 +625,27 @@ async function renderSession(sessionId) {
       <li class="${stage >= 3 ? "is-current" : ""}"><span>3</span>Submit to lecturer</li>
     </ol>
 
+    ${canDelete ? `<div class="toolbar toolbar-end">
+      <button class="btn btn-danger btn-small" id="delete-session">Delete draft session</button>
+    </div>` : ""}
+
+    ${isProcessing ? `<div class="card recording-card" role="status" aria-live="polite">
+      <p class="eyebrow">STEP 1 · CLASS VIDEO</p>
+      <h3>Processing the class recording</h3>
+      <p class="supporting-copy">Klipps is matching faces in the background. This page updates automatically when it finishes, and processing continues if you leave and come back.</p>
+      <div class="upload-progress">
+        <div class="progress-track" role="progressbar" aria-label="Video processing in progress" aria-valuetext="Processing">
+          <div class="progress-fill is-indeterminate" style="width:100%"></div>
+        </div>
+        <span class="progress-label" id="processing-label">Matching faces on the server…</span>
+      </div>
+    </div>` : ""}
+
     ${canAct ? `
     <div class="card recording-card">
       <p class="eyebrow">STEP 1 · CLASS VIDEO</p>
       <h3>Upload the class recording</h3>
-      <p class="supporting-copy">Klipps checks sampled frames against face photos for students enrolled in ${esc(course?.code || "this course")}. Processing runs on this server and may take a few minutes. Keep this page open until it finishes.</p>
+      <p class="supporting-copy">Klipps checks sampled frames against face photos for students enrolled in ${esc(course?.code || "this course")}. Processing runs in the background on this server, so you can leave this page and come back later.</p>
       <div class="toolbar">
         <label class="btn btn-primary file-btn" id="video-btn">Choose class video<input type="file" id="video-input" accept="video/*" aria-label="Choose class video"></label>
         <div class="upload-progress" id="video-progress" hidden>
@@ -565,14 +665,14 @@ async function renderSession(sessionId) {
       ${records.length ? `<table>
         <thead><tr><th scope="col">Student / detection</th><th scope="col">Attendance</th><th scope="col">Match confidence</th><th scope="col">${canAct ? "Review action" : ""}</th></tr></thead>
         <tbody>${recordRows}</tbody>
-      </table>` : `<div class="empty-state"><strong>No attendance records yet</strong><p>${isDraft ? "Upload a class recording to identify enrolled students." : "No attendance records were saved for this session."}</p></div>`}
+      </table>` : `<div class="empty-state"><strong>No attendance records yet</strong><p>${isProcessing ? "The class recording is still processing." : isDraft ? "Upload a class recording to identify enrolled students." : "No attendance records were saved for this session."}</p></div>`}
       ${canAct && records.length && !records.some((r) => r.status === "review") ? `
         <div class="submit-panel">
           <div><strong>All matches reviewed</strong><span>Attendance is ready to send to ${esc(course?.lecturer_name || "the lecturer")}.</span></div>
           <button class="btn btn-primary" id="submit-btn">Submit attendance</button>
         </div>` : ""}
       ${canAct && records.some((r) => r.status === "review") ? `<p class="review-hint"><strong>${reviewCount} item${reviewCount === 1 ? "" : "s"} need${reviewCount === 1 ? "s" : ""} review.</strong> Resolve each item before submitting attendance.</p>` : ""}
-      ${!isDraft ? `<div class="toolbar toolbar-end">
+      ${!isDraft && !isProcessing ? `<div class="toolbar toolbar-end">
         <button class="btn btn-secondary" id="print-btn">Print attendance</button>
       </div>` : ""}
     </section>
@@ -582,6 +682,23 @@ async function renderSession(sessionId) {
 
   const printBtn = $("#print-btn");
   if (printBtn) printBtn.onclick = () => window.print();
+
+  const deleteBtn = $("#delete-session");
+  if (deleteBtn) {
+    deleteBtn.onclick = async () => {
+      if (!confirm("Delete this draft session and all of its attendance records? This cannot be undone.")) return;
+      deleteBtn.disabled = true;
+      try {
+        await api(`/sessions/${s.id}?actor_user_id=${me.id}`, { method: "DELETE" });
+        toast("Session deleted.");
+        state.courses = await api("/courses");
+        navigate(`#/attendance/course/${s.course_id}`);
+      } catch (err) {
+        toast(err.message, true);
+        deleteBtn.disabled = false;
+      }
+    };
+  }
 
   const videoInput = $("#video-input");
   if (videoInput) {
@@ -614,10 +731,10 @@ async function renderSession(sessionId) {
             fill.classList.add("is-indeterminate");
             fill.style.width = "";
             bar.removeAttribute("aria-valuenow");
-            label.textContent = "Upload complete. Matching faces on the server…";
+            label.textContent = "Upload complete. Processing on the server…";
           },
         });
-        toast("Recording processed.");
+        toast("Video uploaded. Processing the class recording...");
       } catch (err) {
         toast(err.message, true);
       } finally {
@@ -670,6 +787,8 @@ async function renderSession(sessionId) {
       }
     };
   }
+
+  if (isProcessing) startProcessingPoll(s.id);
 }
 
 /* ---------- People and face profiles ---------- */
@@ -678,6 +797,7 @@ async function renderPeople() {
   const me = actor();
   const focused = state.users.find((u) => u.id === state.focusUserId);
   const canUploadFocused = focused && canAssistFace(me, focused);
+  const showPeopleSearch = state.users.length > 5;
   view().innerHTML = `<section class="page-intro"><p class="eyebrow">PEOPLE</p><h2>Profiles and face photos</h2><p>Create student and lecturer profiles. Each student needs a clear face photo before attendance matching.</p></section>
     ${focused ? `<section class="card profile-next-step">
       <div class="step-number">1</div>
@@ -702,11 +822,16 @@ async function renderPeople() {
       </section>
       <section class="card people-roster">
         <div class="section-heading"><div><p class="eyebrow">REGISTERED USERS</p><h3>People in Klipps</h3></div><span class="status-pill status-neutral">${state.users.length} total</span></div>
+        ${showPeopleSearch ? `<div class="list-search">
+          <label class="sr-only" for="people-search">Search people</label>
+          <input id="people-search" type="search" placeholder="Search name, email, registration number or role" value="${esc(state.peopleQuery)}">
+        </div>` : ""}
         ${state.users.length ? `<div class="table-wrap"><table class="people-table">
           <thead><tr><th scope="col">Person</th><th scope="col">Registration number</th><th scope="col">Role</th><th scope="col">Face photo</th><th scope="col">Action</th></tr></thead>
           <tbody>${state.users.map((u) => {
             const canUpload = canAssistFace(me, u);
-            return `<tr>
+            const searchText = [u.name, u.email, u.reg_number, u.role, u.is_course_rep ? "course rep" : ""].join(" ").toLowerCase();
+            return `<tr data-search="${esc(searchText)}">
               <td><div class="person-cell"><span class="avatar" aria-hidden="true">${esc((u.name || "?")[0].toUpperCase())}</span><span><strong>${esc(u.name)}</strong><small>${esc(u.email)}</small></span></div></td>
               <td class="mono">${esc(u.reg_number)}</td>
               <td><span class="status-pill status-neutral">${esc(u.role)}</span>${u.is_course_rep ? `<span class="status-pill status-success rep-pill">Course rep</span>` : ""}</td>
@@ -714,7 +839,8 @@ async function renderPeople() {
               <td>${canUpload ? `<label class="btn btn-secondary btn-small file-btn">${u.has_face ? "Replace" : "Upload"}<input type="file" accept="image/jpeg,image/png,image/webp" data-face="${esc(u.id)}" aria-label="${u.has_face ? "Replace" : "Upload"} face photo for ${esc(u.name)}"></label>` : `<span class="muted">No access</span>`}</td>
             </tr>`;
           }).join("")}</tbody>
-        </table></div>` : `<div class="empty-state"><strong>No profiles yet</strong><p>Create a student or lecturer profile to begin.</p></div>`}
+        </table></div>
+        ${showPeopleSearch ? `<p class="muted list-filter-empty" id="people-filter-empty" hidden>No people match that search.</p>` : ""}` : `<div class="empty-state"><strong>No profiles yet</strong><p>Create a student or lecturer profile to begin.</p></div>`}
       </section>
     </div>
     <p class="prototype-note"><strong>Privacy note:</strong> face photos and embeddings are stored locally in this prototype's SQLite database and files folder.</p>`;
@@ -764,6 +890,24 @@ async function renderPeople() {
       }
     };
   });
+
+  const peopleSearch = $("#people-search");
+  if (peopleSearch) {
+    const applyPeopleFilter = () => {
+      const query = peopleSearch.value.trim().toLowerCase();
+      state.peopleQuery = peopleSearch.value;
+      let visible = 0;
+      view().querySelectorAll(".people-table tbody tr").forEach((row) => {
+        const matches = !query || row.dataset.search.includes(query);
+        row.hidden = !matches;
+        if (matches) visible += 1;
+      });
+      const empty = $("#people-filter-empty");
+      if (empty) empty.hidden = visible !== 0;
+    };
+    peopleSearch.oninput = applyPeopleFilter;
+    applyPeopleFilter();
+  }
 }
 
 /* ---------- Courses ---------- */
@@ -771,6 +915,7 @@ async function renderPeople() {
 async function renderCourses() {
   const me = actor();
   const students = state.users.filter((u) => u.role === "student");
+  const showCourseSearch = state.courses.length > 5;
 
   const cards = state.courses.map((c) => {
     const mine = me && me.role === "lecturer" && Number(c.lecturer_id) === me.id;
@@ -778,13 +923,15 @@ async function renderCourses() {
     const repIds = c.course_rep_student_ids || [];
     const enrollable = students.filter((s) => !enrolled.includes(s.id));
     const assignable = students.filter((s) => enrolled.includes(s.id) && !repIds.includes(s.id));
+    const searchText = [c.code, c.title, c.lecturer_name].join(" ").toLowerCase();
     return `
-    <article class="card course-admin-card">
+    <article class="card course-admin-card" data-search="${esc(searchText)}">
       <div class="course-card-heading">
         <div><p class="eyebrow">${esc(c.code)}</p><h3>${esc(c.title)}</h3><span class="course-owner">Lecturer: ${esc(c.lecturer_name)}</span></div>
         <div class="course-card-actions">
           <span class="status-pill status-neutral">${enrolled.length} ${enrolled.length === 1 ? "student" : "students"}</span>
           ${mine ? `<button class="text-button" data-edit-course="${esc(c.id)}">Edit</button>` : ""}
+          ${mine ? `<button class="text-button danger" data-delete-course="${esc(c.id)}">Delete</button>` : ""}
         </div>
       </div>
       ${mine ? `<form class="course-edit-panel form-grid" data-edit-form="${esc(c.id)}" hidden>
@@ -799,7 +946,7 @@ async function renderCourses() {
       <div class="course-card-content">
         <div class="roster-section">
           <div class="subsection-heading"><h4>Enrolled students</h4><span>${enrolled.length}</span></div>
-          ${enrolled.length ? `<div class="tag-list">${enrolled.map((id) => `<span class="person-tag">${esc(userName(id))}</span>`).join("")}</div>` : `<p class="muted">No students enrolled yet.</p>`}
+          ${enrolled.length ? `<div class="tag-list">${enrolled.map((id) => `<span class="person-tag">${esc(userName(id))}${mine ? `<button class="tag-remove" data-unenroll="${esc(c.id)}:${esc(id)}" aria-label="Unenroll ${esc(userName(id))} from ${esc(c.code)}">×</button>` : ""}</span>`).join("")}</div>` : `<p class="muted">No students enrolled yet.</p>`}
           ${mine && enrollable.length ? `<div class="inline-action">
             <label class="sr-only" for="enroll-${esc(c.id)}">Choose a student to enroll in ${esc(c.code)}</label>
             <select id="enroll-${esc(c.id)}">${enrollable.map((s) => `<option value="${esc(s.id)}">${esc(s.name)} · ${esc(s.reg_number)}</option>`).join("")}</select>
@@ -820,6 +967,10 @@ async function renderCourses() {
   }).join("");
 
   view().innerHTML = `<section class="page-intro"><p class="eyebrow">COURSES</p><h2>Course setup</h2><p>Lecturers create a course, add its students, then assign one of them as course representative.</p></section>
+    ${showCourseSearch ? `<div class="list-search">
+      <label class="sr-only" for="course-search">Search courses</label>
+      <input id="course-search" type="search" placeholder="Search course code, title or lecturer" value="${esc(state.coursesQuery)}">
+    </div>` : ""}
     ${me && me.role === "lecturer" ? `
     <section class="card create-course-card">
       <p class="eyebrow">LECTURER ACTION</p><h3>Create a course</h3>
@@ -832,6 +983,7 @@ async function renderCourses() {
     </section>` : `<div class="prototype-note"><strong>Lecturer controls:</strong> course enrollment and representative assignment are available when the prototype identity is a lecturer.</div>`}
     <section class="section-block"><div class="section-heading"><div><p class="eyebrow">COURSE CATALOGUE</p><h3>Courses</h3></div><span class="status-pill status-neutral">${state.courses.length} total</span></div>
       ${state.courses.length ? `<div class="course-admin-list">${cards}</div>` : `<div class="empty-state"><strong>No courses yet</strong><p>${me?.role === "lecturer" ? "Create a course above, then enroll students." : "A lecturer needs to create a course before attendance can be recorded."}</p></div>`}
+      ${showCourseSearch ? `<p class="muted list-filter-empty" id="course-filter-empty" hidden>No courses match that search.</p>` : ""}
     </section>`;
 
   const courseForm = $("#course-form");
@@ -962,6 +1114,63 @@ async function renderCourses() {
       }
     };
   });
+
+  view().querySelectorAll("[data-unenroll]").forEach((btn) => {
+    btn.onclick = async () => {
+      const [courseId, studentId] = btn.dataset.unenroll.split(":").map(Number);
+      if (!confirm(`Unenroll ${userName(studentId)}? Any representative role in this course is removed too.`)) return;
+      btn.disabled = true;
+      try {
+        await api(`/courses/${courseId}/enrollments/${studentId}?lecturer_id=${me.id}&actor_user_id=${me.id}`, { method: "DELETE" });
+        state.courses = await api("/courses");
+        state.users = await api("/users");
+        renderActorPicker();
+        toast("Student unenrolled.");
+        await routeFromHash();
+      } catch (ex) {
+        toast(ex.message, true);
+        btn.disabled = false;
+      }
+    };
+  });
+
+  view().querySelectorAll("[data-delete-course]").forEach((btn) => {
+    btn.onclick = async () => {
+      const course = state.courses.find((c) => c.id === Number(btn.dataset.deleteCourse));
+      if (!course) return;
+      if (!confirm(`Delete ${course.code} ${course.title}? Its draft sessions and records are deleted too. Courses with submitted attendance cannot be deleted.`)) return;
+      btn.disabled = true;
+      try {
+        await api(`/courses/${course.id}?actor_user_id=${me.id}`, { method: "DELETE" });
+        state.courses = await api("/courses");
+        state.users = await api("/users");
+        renderActorPicker();
+        toast("Course deleted.");
+        await routeFromHash();
+      } catch (ex) {
+        toast(ex.message, true);
+        btn.disabled = false;
+      }
+    };
+  });
+
+  const courseSearch = $("#course-search");
+  if (courseSearch) {
+    const applyCourseFilter = () => {
+      const query = courseSearch.value.trim().toLowerCase();
+      state.coursesQuery = courseSearch.value;
+      let visible = 0;
+      view().querySelectorAll(".course-admin-card").forEach((card) => {
+        const matches = !query || card.dataset.search.includes(query);
+        card.hidden = !matches;
+        if (matches) visible += 1;
+      });
+      const empty = $("#course-filter-empty");
+      if (empty) empty.hidden = visible !== 0;
+    };
+    courseSearch.oninput = applyCourseFilter;
+    applyCourseFilter();
+  }
 }
 
 /* ---------- Lecturer inbox ---------- */

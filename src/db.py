@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS attendance_sessions (
     course_title TEXT,
     video_path TEXT,
     status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'processing', 'submitted')),
+    processing_error TEXT,
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -171,7 +172,8 @@ def connect(db_path: str | Path) -> LockedConnection:
 
 _SESSION_COLUMNS = [
     "id", "course_id", "created_by", "session_date", "course_name",
-    "course_title", "video_path", "status", "metadata_json", "created_at",
+    "course_title", "video_path", "status", "processing_error", "metadata_json",
+    "created_at",
 ]
 
 
@@ -226,7 +228,7 @@ def _migrate_attendance_sessions(conn: LockedConnection) -> None:
         _rebuild_attendance_sessions(conn)
         return
     columns = {r["name"] for r in conn.execute("PRAGMA table_info(attendance_sessions)").fetchall()}
-    for name in ("course_name", "course_title"):
+    for name in ("course_name", "course_title", "processing_error"):
         if name not in columns:
             conn.execute(f"ALTER TABLE attendance_sessions ADD COLUMN {name} TEXT")
 
@@ -244,9 +246,14 @@ def init_db(conn: LockedConnection) -> None:
     _migrate_attendance_sessions(conn)
     # 'processing' only exists while this process runs inference. Any rows left
     # in that state at startup are stale from a crashed run, so reset them to
-    # draft; otherwise the session could never be reprocessed or submitted.
+    # draft and leave a visible reason; otherwise the session could never be
+    # reprocessed or submitted.
     conn.execute(
-        "UPDATE attendance_sessions SET status = ? WHERE status = ?",
-        (SESSION_DRAFT, SESSION_PROCESSING),
+        "UPDATE attendance_sessions SET status = ?, processing_error = COALESCE(processing_error, ?) WHERE status = ?",
+        (
+            SESSION_DRAFT,
+            "Video processing was interrupted by a server restart. Upload the video again.",
+            SESSION_PROCESSING,
+        ),
     )
     conn.commit()

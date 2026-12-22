@@ -6,6 +6,9 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
+import time
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -95,7 +98,13 @@ def _write_content_addressed_file(path: Path, content: bytes) -> bool:
 
 
 class AttendanceService:
-    def __init__(self, conn: LockedConnection, face_engine: FaceEngine, data_dir: str | Path = "data") -> None:
+    def __init__(
+        self,
+        conn: LockedConnection,
+        face_engine: FaceEngine,
+        data_dir: str | Path = "data",
+        executor: Executor | None = None,
+    ) -> None:
         self.conn = conn
         self.face_engine = face_engine
         self.data_dir = Path(data_dir)
@@ -103,6 +112,34 @@ class AttendanceService:
         self.videos_dir = self.data_dir / "videos"
         self.faces_dir.mkdir(parents=True, exist_ok=True)
         self.videos_dir.mkdir(parents=True, exist_ok=True)
+        self._executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix="klipps-video")
+        self._owns_executor = executor is None
+        self._jobs_lock = threading.Lock()
+        self._video_jobs: set[Future] = set()
+
+    def shutdown(self) -> None:
+        self.wait_for_video_jobs()
+        if self._owns_executor:
+            self._executor.shutdown(wait=True)
+
+    def wait_for_video_jobs(self, timeout: float | None = None) -> None:
+        """Wait for accepted video jobs; tests use this instead of polling."""
+        with self._jobs_lock:
+            pending = list(self._video_jobs)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        for job in pending:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            job.result(timeout=remaining)
+
+    def _discard_video_job(self, job: Future) -> None:
+        with self._jobs_lock:
+            self._video_jobs.discard(job)
+
+    def _submit_video_job(self, fn, *args, **kwargs) -> None:
+        job = self._executor.submit(fn, *args, **kwargs)
+        with self._jobs_lock:
+            self._video_jobs.add(job)
+        job.add_done_callback(self._discard_video_job)
 
     # Shared permission guards. Keeping them here avoids drifting copies of the
     # same role/ownership SQL in every mutating method.
@@ -708,7 +745,7 @@ class AttendanceService:
                 evidence={"note": f"Additional unknown detections were omitted after {MAX_UNKNOWN_REVIEWS} review items."},
             )
 
-    def process_session_video(
+    def start_session_video_processing(
         self,
         *,
         session_id: int,
@@ -718,6 +755,7 @@ class AttendanceService:
         frame_stride: int = DEFAULT_FRAME_STRIDE,
         match_threshold: float = DEFAULT_MATCH_THRESHOLD,
     ) -> dict[str, Any]:
+        """Claim a draft session and queue the slow video scan in the background."""
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
         if session["status"] in FINAL_SESSION_STATUSES:
             raise AttendanceError("Submitted sessions cannot be reprocessed.")
@@ -749,17 +787,50 @@ class AttendanceService:
             if resolved is not None:
                 raise AttendanceError("Resolved reviews exist. Submit this session instead of reprocessing it.")
             claimed = self.conn.execute(
-                "UPDATE attendance_sessions SET status = ? WHERE id = ? AND status = ?",
+                "UPDATE attendance_sessions SET status = ?, processing_error = NULL WHERE id = ? AND status = ?",
                 (SESSION_PROCESSING, session_id, SESSION_DRAFT),
             )
             if claimed.rowcount != 1:
                 raise AttendanceError("This session is being processed or is no longer a draft.")
-            enrolled_students = self._load_enrolled_students(course_id=int(session["course_id"]))
 
-        matchable_students = [s for s in enrolled_students if s["embedding"] is not None]
+        try:
+            self._submit_video_job(
+                self._run_video_job,
+                session_id=session_id,
+                course_id=int(session["course_id"]),
+                actor_user_id=actor_user_id,
+                video_bytes=video_bytes,
+                video_path=video_path,
+                old_video_path=old_video_path,
+                frame_stride=frame_stride,
+                match_threshold=match_threshold,
+            )
+        except Exception as exc:
+            with self.conn.transaction():
+                self.conn.execute(
+                    "UPDATE attendance_sessions SET status = ?, processing_error = ? WHERE id = ?",
+                    (SESSION_DRAFT, "Could not start video processing.", session_id),
+                )
+            raise AttendanceError("Could not start video processing.") from exc
+        return {"session_id": session_id, "status": SESSION_PROCESSING}
+
+    def _run_video_job(
+        self,
+        *,
+        session_id: int,
+        course_id: int,
+        actor_user_id: int,
+        video_bytes: bytes,
+        video_path: Path,
+        old_video_path: str | None,
+        frame_stride: int,
+        match_threshold: float,
+    ) -> None:
         video_file_created = False
         try:
             video_file_created = _write_content_addressed_file(video_path, video_bytes)
+            enrolled_students = self._load_enrolled_students(course_id=course_id)
+            matchable_students = [s for s in enrolled_students if s["embedding"] is not None]
             present, review_items = self._scan_video(
                 video_path=video_path,
                 matchable_students=matchable_students,
@@ -768,14 +839,14 @@ class AttendanceService:
             )
             with self.conn.transaction():
                 self._require_course_rep(
-                    course_id=int(session["course_id"]),
+                    course_id=course_id,
                     actor_user_id=actor_user_id,
                     message="Only the assigned course representative can perform this action for this course.",
                 )
                 self.conn.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
                 # Re-read the roster at write time: a student enrolled during
                 # inference must still get a record or submission would stall.
-                final_students = self._load_enrolled_students(course_id=int(session["course_id"]))
+                final_students = self._load_enrolled_students(course_id=course_id)
                 self._persist_video_results(
                     session_id=session_id,
                     enrolled_students=final_students,
@@ -783,20 +854,42 @@ class AttendanceService:
                     review_items=review_items,
                 )
                 self.conn.execute(
-                    "UPDATE attendance_sessions SET video_path = ?, status = ? WHERE id = ?",
+                    "UPDATE attendance_sessions SET video_path = ?, status = ?, processing_error = NULL WHERE id = ?",
                     (str(video_path), SESSION_DRAFT, session_id),
                 )
-        except Exception:
+        except Exception as exc:
+            # The client polls the session, so a failure must end in a readable
+            # state: back to draft with the reason attached, records untouched.
             with self.conn.transaction():
-                self.conn.execute("UPDATE attendance_sessions SET status = ? WHERE id = ?", (SESSION_DRAFT, session_id))
+                self.conn.execute(
+                    "UPDATE attendance_sessions SET status = ?, processing_error = ? WHERE id = ?",
+                    (SESSION_DRAFT, str(exc), session_id),
+                )
             if video_file_created and video_path.exists():
                 video_path.unlink()
-            raise
+            return
         if old_video_path and old_video_path != str(video_path):
             stale = Path(old_video_path)
             if stale.exists():
                 stale.unlink()
-        return self.get_session(session_id)
+
+    def process_session_video(self, **kwargs: Any) -> dict[str, Any]:
+        """Synchronous convenience wrapper used by scripts and tests."""
+        accepted = self.start_session_video_processing(**kwargs)
+        self.wait_for_video_jobs()
+        session = self.get_session(int(accepted["session_id"]))
+        if session.get("processing_error"):
+            raise AttendanceError(session["processing_error"])
+        return session
+
+    def session_status(self, *, session_id: int, actor_user_id: int) -> dict[str, Any]:
+        session = self.get_session(session_id)
+        self.assert_can_view_session(session_id=session_id, actor_user_id=actor_user_id, session=session)
+        return {
+            "session_id": int(session["id"]),
+            "status": session["status"],
+            "processing_error": session.get("processing_error"),
+        }
 
     def _require_draft_session(self, *, session_id: int, message: str) -> None:
         # Call inside a transaction: a 'processing' session is mid-inference and
@@ -1031,3 +1124,137 @@ class AttendanceService:
             session.pop("records", None)
             sessions.append(session)
         return sessions
+
+    def unenroll_student(self, *, lecturer_id: int, actor_user_id: int, course_id: int, student_id: int) -> dict[str, Any]:
+        self._require_lecturer_actor(
+            actor_user_id=actor_user_id,
+            lecturer_id=lecturer_id,
+            message="Only the owning lecturer can unenroll students from this course.",
+        )
+        self._require_lecturer_owns_course(
+            lecturer_id=lecturer_id,
+            course_id=course_id,
+            message="Lecturers can only unenroll students from their own courses.",
+        )
+        self._require_student(student_id)
+        with self.conn.transaction():
+            enrollment = self.conn.execute(
+                "SELECT 1 FROM enrollments WHERE course_id = ? AND student_id = ?",
+                (course_id, student_id),
+            ).fetchone()
+            if enrollment is None:
+                raise NotFoundError("Enrollment not found.")
+            open_records = self.conn.execute(
+                """
+                SELECT 1
+                FROM attendance_records r
+                JOIN attendance_sessions s ON s.id = r.session_id
+                WHERE s.course_id = ? AND r.student_id = ? AND s.status != ?
+                LIMIT 1
+                """,
+                (course_id, student_id, SESSION_SUBMITTED),
+            ).fetchone()
+            if open_records is not None:
+                raise AttendanceError(
+                    "This student has attendance records in an open session. Delete or submit that session first."
+                )
+            self.conn.execute(
+                "DELETE FROM course_representatives WHERE course_id = ? AND student_id = ?",
+                (course_id, student_id),
+            )
+            self.conn.execute(
+                "DELETE FROM enrollments WHERE course_id = ? AND student_id = ?",
+                (course_id, student_id),
+            )
+        return {"course_id": course_id, "student_id": student_id, "removed": True}
+
+    def delete_session(self, *, session_id: int, actor_user_id: int) -> dict[str, Any]:
+        with self.conn.transaction():
+            row = self.conn.execute(
+                """
+                SELECT s.*, c.lecturer_id
+                FROM attendance_sessions s
+                JOIN courses c ON c.id = s.course_id
+                WHERE s.id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Attendance session not found.")
+            actor = self._require_user(actor_user_id, message="Actor user not found.")
+            is_lecturer = actor["role"] == ROLE_LECTURER and int(row["lecturer_id"]) == int(actor_user_id)
+            is_rep = actor["role"] == ROLE_STUDENT and self._is_course_rep(
+                course_id=int(row["course_id"]), student_id=actor_user_id
+            )
+            if not (is_lecturer or is_rep):
+                raise PermissionDeniedError(
+                    "Only the course lecturer or assigned course representative can delete this session."
+                )
+            if row["status"] == SESSION_PROCESSING:
+                raise AttendanceError("Cannot delete a session while its video is processing.")
+            if row["status"] in FINAL_SESSION_STATUSES:
+                raise AttendanceError("Submitted sessions cannot be deleted.")
+            video_path = row["video_path"]
+            self.conn.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
+            self.conn.execute("DELETE FROM attendance_sessions WHERE id = ?", (session_id,))
+        if video_path:
+            stale = Path(video_path)
+            if stale.exists():
+                stale.unlink()
+        return {"session_id": session_id, "deleted": True}
+
+    def delete_course(self, *, course_id: int, actor_user_id: int) -> dict[str, Any]:
+        self._require_lecturer_owns_course(
+            lecturer_id=actor_user_id,
+            course_id=course_id,
+            message="Only the owning lecturer can delete this course.",
+        )
+        with self.conn.transaction():
+            self._require_lecturer_owns_course(
+                lecturer_id=actor_user_id,
+                course_id=course_id,
+                message="Only the owning lecturer can delete this course.",
+            )
+            sessions = self.conn.execute(
+                "SELECT id, status, video_path FROM attendance_sessions WHERE course_id = ?",
+                (course_id,),
+            ).fetchall()
+            if any(row["status"] == SESSION_PROCESSING for row in sessions):
+                raise AttendanceError("Cannot delete a course while a session video is processing.")
+            if any(row["status"] in FINAL_SESSION_STATUSES for row in sessions):
+                raise AttendanceError("Courses with submitted attendance cannot be deleted.")
+            video_paths = [row["video_path"] for row in sessions if row["video_path"]]
+            self.conn.execute(
+                "DELETE FROM attendance_records WHERE session_id IN (SELECT id FROM attendance_sessions WHERE course_id = ?)",
+                (course_id,),
+            )
+            self.conn.execute("DELETE FROM attendance_sessions WHERE course_id = ?", (course_id,))
+            self.conn.execute("DELETE FROM course_representatives WHERE course_id = ?", (course_id,))
+            self.conn.execute("DELETE FROM enrollments WHERE course_id = ?", (course_id,))
+            self.conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
+        for path in video_paths:
+            stale = Path(path)
+            if stale.exists():
+                stale.unlink()
+        return {"course_id": course_id, "deleted": True}
+
+    def list_student_attendance(self, *, student_id: int, actor_user_id: int) -> list[dict[str, Any]]:
+        self._require_student(student_id)
+        self._require_user(actor_user_id, message="Actor user not found.")
+        if int(actor_user_id) != int(student_id):
+            raise PermissionDeniedError("Students can only view their own attendance history.")
+        rows = self.conn.execute(
+            """
+            SELECT r.id AS record_id, r.status, r.confidence, r.session_id,
+                   s.session_date, s.course_name, s.course_title,
+                   c.id AS course_id, c.code AS course_code,
+                   c.title AS canonical_course_title
+            FROM attendance_records r
+            JOIN attendance_sessions s ON s.id = r.session_id
+            JOIN courses c ON c.id = s.course_id
+            WHERE r.student_id = ? AND s.status = ?
+            ORDER BY s.session_date DESC, s.id DESC, r.id
+            """,
+            (student_id, SESSION_SUBMITTED),
+        ).fetchall()
+        return [dict(row) for row in rows]

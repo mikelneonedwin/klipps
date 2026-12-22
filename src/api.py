@@ -104,6 +104,7 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         yield
         svc = state.get("service")
         if svc is not None:
+            svc.shutdown()
             svc.conn.close()
 
     app = FastAPI(title="Klipps", version="0.1.0", lifespan=lifespan)
@@ -148,6 +149,10 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
     def update_course(course_id: int, payload: UpdateCourseRequest, svc: AttendanceService = Depends(get_service)):
         return svc.update_course(course_id=course_id, actor_user_id=payload.actor_user_id, code=payload.code, title=payload.title)
 
+    @app.delete("/courses/{course_id}")
+    def delete_course(course_id: int, actor_user_id: int, svc: AttendanceService = Depends(get_service)):
+        return svc.delete_course(course_id=course_id, actor_user_id=actor_user_id)
+
     @app.get("/courses")
     def list_courses(svc: AttendanceService = Depends(get_service)):
         return svc.list_courses()
@@ -159,6 +164,21 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
     @app.post("/courses/{course_id}/enrollments")
     def enroll_student(course_id: int, payload: EnrollmentRequest, svc: AttendanceService = Depends(get_service)):
         return svc.enroll_student(lecturer_id=payload.lecturer_id, actor_user_id=payload.actor_user_id, course_id=course_id, student_id=payload.student_id)
+
+    @app.delete("/courses/{course_id}/enrollments/{student_id}")
+    def unenroll_student(
+        course_id: int,
+        student_id: int,
+        lecturer_id: int,
+        actor_user_id: int,
+        svc: AttendanceService = Depends(get_service),
+    ):
+        return svc.unenroll_student(
+            lecturer_id=lecturer_id,
+            actor_user_id=actor_user_id,
+            course_id=course_id,
+            student_id=student_id,
+        )
 
     @app.post("/sessions")
     def create_session(payload: CreateSessionRequest, svc: AttendanceService = Depends(get_service)):
@@ -178,7 +198,15 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         svc.assert_can_view_session(session_id=session_id, actor_user_id=actor_user_id, session=session)
         return session
 
-    @app.post("/sessions/{session_id}/video")
+    @app.get("/sessions/{session_id}/status")
+    def get_session_status(session_id: int, actor_user_id: int, svc: AttendanceService = Depends(get_service)):
+        return svc.session_status(session_id=session_id, actor_user_id=actor_user_id)
+
+    @app.delete("/sessions/{session_id}")
+    def delete_session(session_id: int, actor_user_id: int, svc: AttendanceService = Depends(get_service)):
+        return svc.delete_session(session_id=session_id, actor_user_id=actor_user_id)
+
+    @app.post("/sessions/{session_id}/video", status_code=202)
     def upload_video(
         session_id: int,
         actor_user_id: int = Form(...),
@@ -186,7 +214,7 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         svc: AttendanceService = Depends(get_service),
     ):
         data = _read_upload(video, MAX_VIDEO_BYTES, "Video")
-        return svc.process_session_video(
+        return svc.start_session_video_processing(
             session_id=session_id,
             actor_user_id=actor_user_id,
             video_bytes=data,
@@ -219,6 +247,10 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         svc: AttendanceService = Depends(get_service),
     ):
         return svc.list_sessions_for_lecturer(lecturer_id=lecturer_id, actor_user_id=actor_user_id, status=status)
+
+    @app.get("/students/{student_id}/attendance")
+    def list_student_attendance(student_id: int, actor_user_id: int, svc: AttendanceService = Depends(get_service)):
+        return svc.list_student_attendance(student_id=student_id, actor_user_id=actor_user_id)
 
     web_dir = Path(__file__).resolve().parent.parent / "web"
     if web_dir.is_dir():

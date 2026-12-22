@@ -6,11 +6,13 @@ Prototype attendance system that uses InsightFace embeddings to identify student
 
 - Registers lecturers and students with name, email, and registration number.
 - Stores a face photo as bytes in SQLite (and also saves a local file path) plus a face embedding for each student.
-- Lets a lecturer create courses, enroll students (with an actor check matching the owning lecturer), and assign a representative for a specific course.
-- Lets an assigned course representative create an attendance session, set the course name and title for that session along with other metadata, and rely on SQLite for the automatic session date. The canonical course record remains lecturer-owned.
-- Processes the video with InsightFace (`FaceAnalysis`) to detect faces and compare embeddings against enrolled student faces for that course.
+- Lets a lecturer create courses, enroll students (with an actor check matching the owning lecturer), and assign a representative for a specific course. Lecturers can also unenroll a student and delete their own courses; a course with submitted attendance cannot be deleted, and deleting one removes its draft sessions, records, and stored videos.
+- Lets an assigned course representative create an attendance session, set the course name and title for that session along with other metadata, and rely on SQLite for the automatic session date. The canonical course record remains lecturer-owned. The course lecturer or representative can delete a draft session, including its records and stored video.
+- Processes the video with InsightFace (`FaceAnalysis`) to detect faces and compare embeddings against enrolled student faces for that course. Uploads return as soon as the job is accepted; the scan runs in the background and the UI polls the session until it finishes. A failed scan puts the session back into draft with the error attached, and a server restart resets any interrupted job.
 - Marks confident matches as present, records enrolled students who were never detected as absent, and flags unknown detections, low-confidence matches, and enrolled students without a face photo for review. The review queue deduplicates obvious repeated detections and is capped at a predictable size.
 - Lets the course representative resolve flagged items, flip an absent record back to present when the video missed a student, and submit the attendance. Lecturers can list submitted sessions for their courses. Reading a session is scoped to its lecturer or assigned representative.
+- Gives every student their own submitted attendance history, scoped to the signed-in prototype identity.
+- Provides client-side search over the People and Courses lists once they grow past a handful of entries.
 
 ## Project layout
 
@@ -18,7 +20,7 @@ Prototype attendance system that uses InsightFace embeddings to identify student
 - `src/db.py` SQLite schema and a connection wrapper that locks whole transactions.
 - `src/face_engine.py` InsightFace engine wrapper (real model) plus embedding helpers.
 - `src/service.py` business logic and permission rules.
-- `src/api.py` FastAPI routes, plus a static single-page frontend in `web/` served at `/` (API docs remain at `/docs`). The UI follows the attendance workflow: create a profile and add a student's face photo, let a lecturer create a course and assign its representative, then let the rep create a dated session with title and metadata, upload class video, resolve uncertain matches, and submit attendance to the lecturer inbox. Views are hash-routed (`#/attendance/course/1`, `#/inbox/session/3`), so refreshing or using the browser back button keeps your place, and video uploads show upload progress while the server matches faces. Since there is no authentication, the prototype identity selector simulates the current user.
+- `src/api.py` FastAPI routes, plus a static single-page frontend in `web/` served at `/` (API docs remain at `/docs`). The UI follows the attendance workflow: create a profile and add a student's face photo, let a lecturer create a course and assign its representative, then let the rep create a dated session with title and metadata, upload class video, resolve uncertain matches, and submit attendance to the lecturer inbox. Video uploads show transfer progress, then the page polls the session while matching runs in the background. Views are hash-routed (`#/attendance/course/1`, `#/inbox/session/3`), so refreshing or using the browser back button keeps your place. Since there is no authentication, the prototype identity selector simulates the current user.
 - `tests/` unit and API tests using a deterministic fake face engine, plus a mocked test of the real engine wrapper.
 
 ## InsightFace reference
