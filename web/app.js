@@ -23,8 +23,6 @@ const NAV_HASH = {
   submissions: "#/inbox",
 };
 
-const GO_HASH = { ...NAV_HASH };
-
 /* ---------- shared helpers ---------- */
 
 function esc(value) {
@@ -95,14 +93,18 @@ function userName(id) {
   return u ? u.name : `#${id}`;
 }
 
+function pill(status, label) {
+  return `<span class="status-pill status-${esc(status)}">${esc(label)}</span>`;
+}
+
 function stamp(status) {
   const label = { draft: "Draft", processing: "Processing", submitted: "Submitted", approved: "Submitted" }[status] || status;
-  return `<span class="status-pill status-${esc(status)}">${esc(label)}</span>`;
+  return pill(status, label);
 }
 
 function mark(status) {
   const label = { present: "Present", absent: "Absent", review: "Needs review" }[status] || status;
-  return `<span class="status-pill status-${esc(status)}">${esc(label)}</span>`;
+  return pill(status, label);
 }
 
 function countsLine(records) {
@@ -339,7 +341,7 @@ async function renderOverview() {
     <p class="prototype-note"><strong>Prototype mode:</strong> there is no sign-in yet. Use the identity selector above to test the lecturer and student journeys.</p>`;
 
   view().querySelectorAll("[data-go]").forEach((button) => {
-    button.onclick = () => navigate(GO_HASH[button.dataset.go] || "#/overview");
+    button.onclick = () => navigate(NAV_HASH[button.dataset.go] || "#/overview");
   });
 }
 
@@ -417,7 +419,6 @@ async function renderRegister() {
           <span class="ledger-sub">${esc(s.course_title || "")} · ${esc(userName(s.created_by))}${s.metadata && s.metadata.topic ? ` · ${esc(s.metadata.topic)}` : ""}</span>
         </span>
         ${stamp(s.status)}
-        ${countsLine(s.records)}
       </button>`).join("") : `<div class="empty-state"><strong>No attendance sessions yet</strong><p>${isRep ? "Describe the class above to create the first session." : "A course representative has not recorded a class yet."}</p></div>`}
   </div>`;
 
