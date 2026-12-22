@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Klipps | Attendance workspace</title>
+<meta name="description" content="Klipps attendance workspace: record class attendance from video with face matching.">
+<meta name="theme-color" content="#153432">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23176d65'/%3E%3Ctext x='16' y='22' font-family='system-ui,sans-serif' font-size='18' font-weight='700' text-anchor='middle' fill='white'%3EK%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<noscript><div class="noscript-note">Klipps needs JavaScript enabled to run the attendance workspace.</div></noscript>
+<div class="desk">
+  <aside class="rail">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">K</span>
+      <div>
+        <div class="brand-name">Klipps</div>
+        <div class="brand-sub">Attendance workspace</div>
+      </div>
+    </div>
+    <nav class="nav" id="nav">
+      <button class="nav-item is-active" data-view="overview" aria-current="page">Overview</button>
+      <button class="nav-item" data-view="register">Attendance</button>
+      <button class="nav-item" data-view="people">People</button>
+      <button class="nav-item" data-view="courses">Courses</button>
+      <button class="nav-item" data-view="submissions">Inbox</button>
+    </nav>
+    <div class="rail-foot">Prototype mode<br>Identity is simulated for local testing.</div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div>
+        <p class="topbar-kicker">KLIPPS / ATTENDANCE</p>
+        <h1 class="view-title" id="view-title">Overview</h1>
+      </div>
+      <label class="actor-picker">
+        <span>Prototype identity</span>
+        <select id="actor-select" aria-label="Choose the user represented in this prototype"></select>
+      </label>
+    </header>
+    <main id="view" class="view"></main>
+  </div>
+</div>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

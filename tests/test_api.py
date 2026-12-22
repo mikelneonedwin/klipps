@@ -106,6 +106,39 @@ def test_assign_course_rep_requires_matching_actor(tmp_path):
     assert r.status_code == 403
 
 
+def test_api_assign_course_rep_requires_enrollment(tmp_path):
+    app = create_app(db_path=tmp_path / "attendance.db", face_engine=FakeFaceEngine())
+    client = TestClient(app)
+
+    lecturer = client.post("/users", json={"name": "Lecturer", "email": "lec@example.com", "reg_number": "LEC1", "role": "lecturer"}).json()
+    student = client.post("/users", json={"name": "Alice", "email": "alice@example.com", "reg_number": "STU1", "role": "student"}).json()
+    course = client.post("/courses", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
+
+    response = client.post(
+        f"/lecturers/{lecturer['id']}/course-reps/{student['id']}",
+        json={"course_id": course["id"], "actor_user_id": lecturer["id"]},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "A course representative must be enrolled in the course."
+
+
+def test_face_photo_is_not_exposed_by_api(tmp_path):
+    app = create_app(db_path=tmp_path / "attendance.db", face_engine=FakeFaceEngine())
+    client = TestClient(app)
+    student = client.post("/users", json={"name": "Alice", "email": "alice@example.com", "reg_number": "STU1", "role": "student"}).json()
+    uploaded = client.post(
+        f"/users/{student['id']}/face",
+        data={"actor_user_id": str(student["id"])},
+        files={"photo": ("alice.jpg", make_face_image((0, 0, 255)), "image/jpeg")},
+    )
+    assert uploaded.status_code == 200
+
+    response = client.get(f"/users/{student['id']}/face/photo")
+
+    assert response.status_code == 404
+
+
 def test_api_session_read_is_scoped(tmp_path):
     app = create_app(db_path=tmp_path / "attendance.db", face_engine=FakeFaceEngine())
     client = TestClient(app)
@@ -114,9 +147,21 @@ def test_api_session_read_is_scoped(tmp_path):
     alice = client.post("/users", json={"name": "Alice", "email": "alice@example.com", "reg_number": "STU1", "role": "student"}).json()
     outsider = client.post("/users", json={"name": "Outsider", "email": "out@example.com", "reg_number": "STU9", "role": "student"}).json()
     course = client.post("/courses", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "code": "CSC101", "title": "Intro"}).json()
+    client.post(f"/courses/{course['id']}/enrollments", json={"lecturer_id": lecturer["id"], "actor_user_id": lecturer["id"], "student_id": alice["id"]})
     client.post(f"/lecturers/{lecturer['id']}/course-reps/{alice['id']}", json={"course_id": course["id"], "actor_user_id": lecturer["id"]})
     session = client.post("/sessions", json={"course_id": course["id"], "created_by": alice["id"], "metadata": {}}).json()
 
     assert client.get(f"/sessions/{session['id']}", params={"actor_user_id": alice["id"]}).status_code == 200
     assert client.get(f"/sessions/{session['id']}", params={"actor_user_id": lecturer["id"]}).status_code == 200
     assert client.get(f"/sessions/{session['id']}", params={"actor_user_id": outsider["id"]}).status_code == 403
+
+
+def test_web_frontend_is_served(tmp_path):
+    app = create_app(db_path=tmp_path / "attendance.db", face_engine=FakeFaceEngine())
+    client = TestClient(app)
+
+    index = client.get("/")
+    assert index.status_code == 200
+    assert "Klipps" in index.text
+    assert client.get("/app.js").status_code == 200
+    assert client.get("/styles.css").status_code == 200

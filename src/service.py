@@ -76,6 +76,24 @@ def _validate_match_threshold(value: float) -> float:
     return threshold
 
 
+def _write_content_addressed_file(path: Path, content: bytes) -> bool:
+    created = False
+    try:
+        with path.open("xb") as file:
+            created = True
+            if file.write(content) != len(content):
+                raise OSError("Incomplete write to content-addressed file.")
+    except FileExistsError:
+        if path.read_bytes() != content:
+            raise AttendanceError(f"Existing file {path.name} does not match its content-addressed name.")
+        return False
+    except OSError:
+        if created and path.exists():
+            path.unlink()
+        raise
+    return True
+
+
 class AttendanceService:
     def __init__(self, conn: LockedConnection, face_engine: FaceEngine, data_dir: str | Path = "data") -> None:
         self.conn = conn
@@ -149,7 +167,12 @@ class AttendanceService:
 
     def _is_course_rep(self, *, course_id: int, student_id: int) -> bool:
         return self.conn.execute(
-            "SELECT 1 FROM course_representatives WHERE course_id = ? AND student_id = ?",
+            """
+            SELECT 1
+            FROM course_representatives cr
+            JOIN enrollments e ON e.course_id = cr.course_id AND e.student_id = cr.student_id
+            WHERE cr.course_id = ? AND cr.student_id = ?
+            """,
             (course_id, student_id),
         ).fetchone() is not None
 
@@ -200,7 +223,13 @@ class AttendanceService:
     def _shape_user(self, row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
         rep_rows = self.conn.execute(
-            "SELECT course_id FROM course_representatives WHERE student_id = ? ORDER BY course_id",
+            """
+            SELECT cr.course_id
+            FROM course_representatives cr
+            JOIN enrollments e ON e.course_id = cr.course_id AND e.student_id = cr.student_id
+            WHERE cr.student_id = ?
+            ORDER BY cr.course_id
+            """,
             (int(data["id"]),),
         ).fetchall()
         data["course_rep_course_ids"] = [int(r["course_id"]) for r in rep_rows]
@@ -246,7 +275,7 @@ class AttendanceService:
         digest = hashlib.sha256(image_bytes).hexdigest()[:12]
         photo_path = self.faces_dir / f"user_{user_id}_{digest}{suffix}"
         old_photo_path = Path(user["face_photo_path"]) if user["face_photo_path"] else None
-        photo_path.write_bytes(image_bytes)
+        photo_file_created = _write_content_addressed_file(photo_path, image_bytes)
         try:
             with self.conn.transaction():
                 self.conn.execute(
@@ -254,7 +283,7 @@ class AttendanceService:
                     (_encode_embedding(embedding), sqlite3.Binary(image_bytes), str(photo_path), user_id),
                 )
         except Exception:
-            if photo_path.exists():
+            if photo_file_created and photo_path.exists():
                 photo_path.unlink()
             raise
         if old_photo_path and old_photo_path != photo_path and old_photo_path.exists():
@@ -283,8 +312,12 @@ class AttendanceService:
         self._require_student(student_id)
         with self.conn.transaction():
             if is_course_rep:
-                # Assignment does not alter the class roster. The rep may be
-                # enrolled separately if they should also be marked present.
+                enrolled = self.conn.execute(
+                    "SELECT 1 FROM enrollments WHERE course_id = ? AND student_id = ?",
+                    (course_id, student_id),
+                ).fetchone()
+                if enrolled is None:
+                    raise AttendanceError("A course representative must be enrolled in the course.")
                 self.conn.execute(
                     "INSERT OR IGNORE INTO course_representatives (course_id, student_id, assigned_by) VALUES (?, ?, ?)",
                     (course_id, student_id, lecturer_id),
@@ -408,6 +441,11 @@ class AttendanceService:
         payload["course_title"] = course_title_value
         payload["course_code"] = course["code"]
         with self.conn.transaction():
+            self._require_course_rep(
+                course_id=int(course["id"]),
+                actor_user_id=created_by,
+                message="Only the assigned course representative can create an attendance session for this course.",
+            )
             cur = self.conn.execute(
                 """
                 INSERT INTO attendance_sessions
@@ -537,14 +575,12 @@ class AttendanceService:
     def _scan_video(
         self,
         *,
-        video_bytes: bytes,
         video_path: Path,
         matchable_students: list[dict[str, Any]],
         frame_stride: int,
         threshold: float,
     ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
         """Decode sampled frames and collect best matches plus uncertain detections."""
-        video_path.write_bytes(video_bytes)
         cap = cv2.VideoCapture(str(video_path))
         present: dict[int, dict[str, Any]] = {}
         review_items: list[dict[str, Any]] = []
@@ -701,8 +737,11 @@ class AttendanceService:
         with self.conn.transaction():
             # Re-verify the rep assignment inside the claim so a rep removed
             # between the permission check and this transaction cannot proceed.
-            if not self._is_course_rep(course_id=int(session["course_id"]), student_id=actor_user_id):
-                raise PermissionDeniedError("Only the assigned course representative can perform this action for this course.")
+            self._require_course_rep(
+                course_id=int(session["course_id"]),
+                actor_user_id=actor_user_id,
+                message="Only the assigned course representative can perform this action for this course.",
+            )
             resolved = self.conn.execute(
                 "SELECT 1 FROM attendance_records WHERE session_id = ? AND resolved_by IS NOT NULL LIMIT 1",
                 (session_id,),
@@ -718,15 +757,21 @@ class AttendanceService:
             enrolled_students = self._load_enrolled_students(course_id=int(session["course_id"]))
 
         matchable_students = [s for s in enrolled_students if s["embedding"] is not None]
+        video_file_created = False
         try:
+            video_file_created = _write_content_addressed_file(video_path, video_bytes)
             present, review_items = self._scan_video(
-                video_bytes=video_bytes,
                 video_path=video_path,
                 matchable_students=matchable_students,
                 frame_stride=frame_stride,
                 threshold=match_threshold,
             )
             with self.conn.transaction():
+                self._require_course_rep(
+                    course_id=int(session["course_id"]),
+                    actor_user_id=actor_user_id,
+                    message="Only the assigned course representative can perform this action for this course.",
+                )
                 self.conn.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
                 # Re-read the roster at write time: a student enrolled during
                 # inference must still get a record or submission would stall.
@@ -744,7 +789,7 @@ class AttendanceService:
         except Exception:
             with self.conn.transaction():
                 self.conn.execute("UPDATE attendance_sessions SET status = ? WHERE id = ?", (SESSION_DRAFT, session_id))
-            if video_path.exists():
+            if video_file_created and video_path.exists():
                 video_path.unlink()
             raise
         if old_video_path and old_video_path != str(video_path):
@@ -771,6 +816,11 @@ class AttendanceService:
     def resolve_review_record(self, *, session_id: int, record_id: int, actor_user_id: int, student_id: int | None, mark_present: bool) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
         with self.conn.transaction():
+            self._require_course_rep(
+                course_id=int(session["course_id"]),
+                actor_user_id=actor_user_id,
+                message="Only the assigned course representative can perform this action for this course.",
+            )
             self._require_draft_session(session_id=session_id, message="Only draft sessions can be modified.")
             record = self.conn.execute(
                 "SELECT * FROM attendance_records WHERE id = ? AND session_id = ?",
@@ -833,6 +883,11 @@ class AttendanceService:
     def submit_session(self, *, session_id: int, actor_user_id: int) -> dict[str, Any]:
         session = self._require_course_rep_for_session(session_id=session_id, actor_user_id=actor_user_id)
         with self.conn.transaction():
+            self._require_course_rep(
+                course_id=int(session["course_id"]),
+                actor_user_id=actor_user_id,
+                message="Only the assigned course representative can submit this session.",
+            )
             # Re-read status inside the lock so a concurrent submit cannot be
             # missed between the permission check and this transaction.
             self._require_draft_session(session_id=session_id, message="Only draft sessions can be submitted.")
@@ -848,28 +903,39 @@ class AttendanceService:
             review_count = int(counts["review_count"] or 0) if counts is not None else 0
             if total_count == 0:
                 raise AttendanceError("Process a class video before submitting attendance.")
-            enrolled = self.conn.execute(
-                "SELECT COUNT(*) AS enrolled_count FROM enrollments WHERE course_id = ?",
-                (int(session["course_id"]),),
+            missing = self.conn.execute(
+                """
+                SELECT e.student_id
+                FROM enrollments e
+                WHERE e.course_id = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM attendance_records r
+                      WHERE r.session_id = ? AND r.student_id = e.student_id
+                  )
+                LIMIT 1
+                """,
+                (int(session["course_id"]), session_id),
             ).fetchone()
-            if enrolled is not None and int(enrolled["enrolled_count"]) > 0:
-                # Set difference, not counts: a stray record for a non-enrolled
-                # student must not mask a missing enrolled student.
-                missing = self.conn.execute(
-                    """
-                    SELECT e.student_id
-                    FROM enrollments e
-                    WHERE e.course_id = ?
-                      AND NOT EXISTS (
-                          SELECT 1 FROM attendance_records r
-                          WHERE r.session_id = ? AND r.student_id = e.student_id
-                      )
-                    LIMIT 1
-                    """,
-                    (int(session["course_id"]), session_id),
-                ).fetchone()
-                if missing is not None:
-                    raise AttendanceError("Every enrolled student must have an attendance record before submitting.")
+            if missing is not None:
+                raise AttendanceError("Every enrolled student must have an attendance record before submitting.")
+            stray = self.conn.execute(
+                """
+                SELECT r.student_id
+                FROM attendance_records r
+                WHERE r.session_id = ?
+                  AND r.student_id IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM enrollments e
+                      WHERE e.course_id = ? AND e.student_id = r.student_id
+                  )
+                LIMIT 1
+                """,
+                (session_id, int(session["course_id"])),
+            ).fetchone()
+            if stray is not None:
+                raise AttendanceError(
+                    "Attendance contains students who are no longer enrolled. Restore their enrollment before submitting."
+                )
             if review_count > 0:
                 raise AttendanceError("Resolve all review items before submitting.")
             self.conn.execute("UPDATE attendance_sessions SET status = ? WHERE id = ?", (SESSION_SUBMITTED, session_id))
@@ -911,3 +977,57 @@ class AttendanceService:
         query += " ORDER BY s.id DESC"
         rows = self.conn.execute(query, tuple(params)).fetchall()
         return [self.get_session(int(row["id"])) for row in rows]
+
+    def list_courses(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT c.*, u.name AS lecturer_name
+            FROM courses c
+            JOIN users u ON u.id = c.lecturer_id
+            ORDER BY c.code, c.title
+            """
+        ).fetchall()
+        courses: list[dict[str, Any]] = []
+        for row in rows:
+            course = dict(row)
+            course_id = int(course["id"])
+            course["enrolled_student_ids"] = [
+                int(r["student_id"])
+                for r in self.conn.execute(
+                    "SELECT student_id FROM enrollments WHERE course_id = ? ORDER BY student_id",
+                    (course_id,),
+                ).fetchall()
+            ]
+            course["course_rep_student_ids"] = [
+                int(r["student_id"])
+                for r in self.conn.execute(
+                    """
+                    SELECT cr.student_id
+                    FROM course_representatives cr
+                    JOIN enrollments e ON e.course_id = cr.course_id AND e.student_id = cr.student_id
+                    WHERE cr.course_id = ?
+                    ORDER BY cr.student_id
+                    """,
+                    (course_id,),
+                ).fetchall()
+            ]
+            courses.append(course)
+        return courses
+
+    def list_sessions_for_course(self, *, course_id: int, actor_user_id: int) -> list[dict[str, Any]]:
+        course = self._require_course(course_id)
+        actor = self._require_user(actor_user_id, message="Actor user not found.")
+        is_lecturer = actor["role"] == ROLE_LECTURER and int(course["lecturer_id"]) == int(actor_user_id)
+        is_rep = actor["role"] == ROLE_STUDENT and self._is_course_rep(course_id=course_id, student_id=actor_user_id)
+        if not (is_lecturer or is_rep):
+            raise PermissionDeniedError("Only the course lecturer or assigned course representative can view this course's sessions.")
+        rows = self.conn.execute(
+            "SELECT id FROM attendance_sessions WHERE course_id = ? ORDER BY session_date DESC, id DESC",
+            (course_id,),
+        ).fetchall()
+        sessions = []
+        for row in rows:
+            session = self.get_session(int(row["id"]))
+            session.pop("records", None)
+            sessions.append(session)
+        return sessions

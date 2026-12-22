@@ -18,16 +18,12 @@ Prototype attendance system that uses InsightFace embeddings to identify student
 - `src/db.py` SQLite schema and a connection wrapper that locks whole transactions.
 - `src/face_engine.py` InsightFace engine wrapper (real model) plus embedding helpers.
 - `src/service.py` business logic and permission rules.
-- `src/api.py` FastAPI routes.
+- `src/api.py` FastAPI routes, plus a static single-page frontend in `web/` served at `/` (API docs remain at `/docs`). The UI follows the attendance workflow: create a profile and add a student's face photo, let a lecturer create a course and assign its representative, then let the rep create a dated session with title and metadata, upload class video, resolve uncertain matches, and submit attendance to the lecturer inbox. Views are hash-routed (`#/attendance/course/1`, `#/inbox/session/3`), so refreshing or using the browser back button keeps your place, and video uploads show upload progress while the server matches faces. Since there is no authentication, the prototype identity selector simulates the current user.
 - `tests/` unit and API tests using a deterministic fake face engine, plus a mocked test of the real engine wrapper.
 
 ## InsightFace reference
 
-For local research, the InsightFace repo was shallow-cloned to:
-
-`/home/winner/workspace/pkgs/insightface`
-
-The clone step is reproducible with `bash scripts/fetch_insightface.sh` (override the target path with the first argument). The app itself uses the `insightface` package declared in `pyproject.toml`.
+For local research, the InsightFace repo can be shallow-cloned with `bash scripts/fetch_insightface.sh` (it defaults to `$HOME/workspace/pkgs/insightface`, and the target path can be overridden with the first argument). The app itself uses the `insightface` package declared in `pyproject.toml`.
 
 The implementation is based on InsightFace's `FaceAnalysis` app and embedding flow (`FaceAnalysis.prepare/get`, embeddings compared by cosine similarity).
 
@@ -37,12 +33,17 @@ Studying `deepinsight/insightface` turned up the concrete API surface this app r
 
 ## Run
 
+The tested environment is Python 3.14 with the exact versions in `requirements.lock.txt`, which were frozen from a venv that passes the full test suite. Python 3.14 is also recorded in `.python-version` for setup tools that read it.
+
 ```bash
-python -m venv .venv
+python3.14 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -r requirements.lock.txt
+pip install --no-deps -e .
 uvicorn src.api:app --reload
 ```
+
+`pyproject.toml` pins its direct dependencies to the same versions, and the lockfile additionally pins every transitive dependency, so a fresh install does not silently float to newer releases of the face recognition stack. Regenerate the lockfile only as part of a deliberate upgrade, and rerun the tests afterwards. The local database and uploaded media under `data/` are demo state for the prototype and are not committed.
 
 ## Tests
 
@@ -52,4 +53,4 @@ uvicorn src.api:app --reload
 
 ## Notes
 
-This is a prototype. It does not include production authentication, so API callers pass actor IDs. Role, course-ownership, and course-representative rules are enforced in the service layer, and session reads are scoped to the owning lecturer or assigned representative. The real InsightFace model is loaded lazily by `InsightFaceEngine`; the unit tests inject a fake engine and separately exercise the real wrapper with a mocked `FaceAnalysis`.
+This is a prototype, not safe to expose publicly. It does not include authentication, so API callers can supply actor IDs; service-layer role and ownership checks are workflow guards, not a security boundary. Session reads are scoped to the owning lecturer or assigned representative, and face photos are stored for matching but are not served by a public route. The real InsightFace model is loaded lazily by `InsightFaceEngine`; the unit tests inject a fake engine and separately exercise the real wrapper with a mocked `FaceAnalysis`.

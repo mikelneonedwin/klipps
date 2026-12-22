@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .db import LockedConnection, connect, init_db
@@ -147,6 +148,14 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
     def update_course(course_id: int, payload: UpdateCourseRequest, svc: AttendanceService = Depends(get_service)):
         return svc.update_course(course_id=course_id, actor_user_id=payload.actor_user_id, code=payload.code, title=payload.title)
 
+    @app.get("/courses")
+    def list_courses(svc: AttendanceService = Depends(get_service)):
+        return svc.list_courses()
+
+    @app.get("/courses/{course_id}/sessions")
+    def list_course_sessions(course_id: int, actor_user_id: int, svc: AttendanceService = Depends(get_service)):
+        return svc.list_sessions_for_course(course_id=course_id, actor_user_id=actor_user_id)
+
     @app.post("/courses/{course_id}/enrollments")
     def enroll_student(course_id: int, payload: EnrollmentRequest, svc: AttendanceService = Depends(get_service)):
         return svc.enroll_student(lecturer_id=payload.lecturer_id, actor_user_id=payload.actor_user_id, course_id=course_id, student_id=payload.student_id)
@@ -210,6 +219,10 @@ def create_app(db_path: str | Path = "data/attendance.db", face_engine: Any | No
         svc: AttendanceService = Depends(get_service),
     ):
         return svc.list_sessions_for_lecturer(lecturer_id=lecturer_id, actor_user_id=actor_user_id, status=status)
+
+    web_dir = Path(__file__).resolve().parent.parent / "web"
+    if web_dir.is_dir():
+        app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")
 
     return app
 

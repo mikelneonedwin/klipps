@@ -85,8 +85,24 @@ class LockedConnection:
                 self._conn.commit()
 
 
-SCHEMA = """
+ATTENDANCE_SESSIONS_DDL = """
+CREATE TABLE IF NOT EXISTS attendance_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    course_id INTEGER NOT NULL REFERENCES courses(id),
+    created_by INTEGER NOT NULL REFERENCES users(id),
+    session_date TEXT NOT NULL DEFAULT (date('now')),
+    course_name TEXT,
+    course_title TEXT,
+    video_path TEXT,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'processing', 'submitted')),
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"""
+
+SCHEMA = f"""
 PRAGMA foreign_keys = ON;
+{ATTENDANCE_SESSIONS_DDL}
 
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -124,26 +140,13 @@ CREATE TABLE IF NOT EXISTS enrollments (
     PRIMARY KEY (course_id, student_id)
 );
 
-CREATE TABLE IF NOT EXISTS attendance_sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    course_id INTEGER NOT NULL REFERENCES courses(id),
-    created_by INTEGER NOT NULL REFERENCES users(id),
-    session_date TEXT NOT NULL DEFAULT (date('now')),
-    course_name TEXT,
-    course_title TEXT,
-    video_path TEXT,
-    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'processing', 'submitted')),
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
 CREATE TABLE IF NOT EXISTS attendance_records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id INTEGER NOT NULL REFERENCES attendance_sessions(id),
     student_id INTEGER REFERENCES users(id),
     status TEXT NOT NULL CHECK (status IN ('present', 'absent', 'review')),
     confidence REAL,
-    evidence_json TEXT NOT NULL DEFAULT '{}',
+    evidence_json TEXT NOT NULL DEFAULT '{{}}',
     resolved_by INTEGER REFERENCES users(id),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(session_id, student_id)
@@ -166,16 +169,78 @@ def connect(db_path: str | Path) -> LockedConnection:
     return LockedConnection(conn)
 
 
+_SESSION_COLUMNS = [
+    "id", "course_id", "created_by", "session_date", "course_name",
+    "course_title", "video_path", "status", "metadata_json", "created_at",
+]
+
+
+def _rebuild_attendance_sessions(conn: LockedConnection) -> None:
+    """Rebuild attendance_sessions when its CHECK constraint predates 'processing'.
+
+    SQLite cannot alter a CHECK constraint, so the table is recreated and rows
+    are copied across. Foreign keys are disabled for the swap because
+    attendance_records references the old table.
+    """
+    conn.executescript("PRAGMA foreign_keys = OFF;")
+    try:
+        with conn.transaction():
+            new_ddl = (
+                ATTENDANCE_SESSIONS_DDL
+                .replace("IF NOT EXISTS ", "")
+                .replace("attendance_sessions (", "attendance_sessions_new (")
+            )
+            conn.execute(new_ddl)
+            old_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(attendance_sessions)").fetchall()
+            }
+            common = [c for c in _SESSION_COLUMNS if c in old_cols]
+            selects = ", ".join(
+                "CASE status WHEN 'approved' THEN 'submitted' ELSE status END"
+                if c == "status"
+                else c
+                for c in common
+            )
+            conn.execute(
+                f"INSERT INTO attendance_sessions_new ({', '.join(common)}) "
+                f"SELECT {selects} FROM attendance_sessions"
+            )
+            conn.execute("DROP TABLE attendance_sessions")
+            conn.execute("ALTER TABLE attendance_sessions_new RENAME TO attendance_sessions")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_course ON attendance_sessions(course_id)"
+            )
+    finally:
+        conn.executescript("PRAGMA foreign_keys = ON;")
+
+
 def _migrate_attendance_sessions(conn: LockedConnection) -> None:
     """Add attendance_sessions columns introduced after the first prototype schema."""
-    columns = {row["name"] for row in conn.execute("PRAGMA table_info(attendance_sessions)").fetchall()}
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'attendance_sessions'"
+    ).fetchone()
+    if row is None:
+        return
+    if "'processing'" not in row["sql"]:
+        _rebuild_attendance_sessions(conn)
+        return
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(attendance_sessions)").fetchall()}
     for name in ("course_name", "course_title"):
         if name not in columns:
             conn.execute(f"ALTER TABLE attendance_sessions ADD COLUMN {name} TEXT")
 
 
+def _migrate_users(conn: LockedConnection) -> None:
+    """Add users columns introduced after the first prototype schema."""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "face_photo" not in columns:
+        conn.execute("ALTER TABLE users ADD COLUMN face_photo BLOB")
+
+
 def init_db(conn: LockedConnection) -> None:
     conn.executescript(SCHEMA)
+    _migrate_users(conn)
     _migrate_attendance_sessions(conn)
     # 'processing' only exists while this process runs inference. Any rows left
     # in that state at startup are stale from a crashed run, so reset them to
